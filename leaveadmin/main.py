@@ -625,17 +625,37 @@ async def api_leave_operation_evidence(ref_id: str):
     return {"code": 200, "data": evidence}
 
 
+def require_attendance_credential(request: Request):
+    secret = os.getenv('LEAVEADMIN_ATTENDANCE_AUTH', '')
+    if not secret or secret == AUTH_PASSWORD or not hmac.compare_digest(
+            request.headers.get('X-Attendance-Auth', '').encode(), secret.encode()):
+        raise HTTPException(status_code=403, detail='登记服务凭据无效')
+
+
 @app.get('/api/leave/approval-detail')
-async def api_leave_approval_detail(instance_id: str):
-    # 企业应用凭据只留在Admin；保留原生响应，不伪造模板或实例字段。
-    allowed = os.getenv('LEAVEADMIN_ATTENDANCE_INSTANCE_ID', '')
-    if not allowed or instance_id != allowed:
-        raise HTTPException(status_code=403, detail='审批不在当前授权查询范围')
-    from leaveadmin.attendance_registration import fetch_approval
+async def api_leave_approval_detail(instance_id: str, request: Request,
+                                   process_code: str = '', event_id: str = '', corp_id: str = ''):
+    # 查询不再借用登记单号；非旧试点实例须受信Worker凭据、事件范围和人员范围。
+    from leaveadmin.attendance_registration import (
+        fetch_approval, require_attendance_scope, require_scoped_person)
+    try:
+        scoped = require_attendance_scope(instance_id=instance_id, process_code=process_code,
+                                          event_id=event_id, corp_id=corp_id)
+    except PermissionError:
+        raise HTTPException(status_code=403, detail='审批不在当前授权查询范围') from None
+    if scoped:
+        require_attendance_credential(request)
     try:
         response = await fetch_approval(instance_id)
     except Exception:
         raise HTTPException(status_code=502, detail='企业应用审批查询失败') from None
+    if scoped:
+        try:
+            require_scoped_person(response)
+        except PermissionError:
+            raise HTTPException(status_code=403, detail='休假人不在授权查询范围') from None
+        except (ValueError, KeyError, TypeError):
+            raise HTTPException(status_code=409, detail='审批表单无法按公休契约核实') from None
     return {'code': 200, 'data': {'source': 'enterprise_app',
             'instance_id': instance_id, 'response': response}}
 
@@ -644,32 +664,55 @@ class ManualAttendanceRequest(BaseModel):
     instance_id: str
     business_id: str
     ref_id: str
-    jump_url: str
+    jump_url: str = ''
+    process_code: str = ''
+    event_id: str = ''
 
 
 @app.post('/api/leave/attendance/register-manual')
 async def api_register_manual_attendance(req: ManualAttendanceRequest, request: Request):
-    """独立凭据+服务端指定单据的人工登记；默认关闭，不接审批事件自动化。"""
-    secret = os.getenv('LEAVEADMIN_ATTENDANCE_AUTH', '')
-    allowed_instance = os.getenv('LEAVEADMIN_ATTENDANCE_INSTANCE_ID', '')
+    """兼容旧单试点；连续处理必须启用模板/人员范围并使用独立服务凭据。"""
     corp_id = os.getenv('LEAVEADMIN_ATTENDANCE_CORP_ID', '')
-    if not secret or not allowed_instance or not corp_id:
-        raise HTTPException(status_code=503, detail='人工假勤登记未启用')
-    if secret == AUTH_PASSWORD or not hmac.compare_digest(
-            request.headers.get('X-Attendance-Auth', '').encode(), secret.encode()):
-        raise HTTPException(status_code=403, detail='人工登记凭据无效')
-    if req.instance_id != allowed_instance:
-        raise HTTPException(status_code=403, detail='该审批不在本次人工登记范围')
+    if not corp_id:
+        raise HTTPException(status_code=503, detail='假勤登记未启用')
+    require_attendance_credential(request)
     from leaveadmin.attendance_registration import register_manual_leave
     try:
         result = await register_manual_leave(corp_id=corp_id, instance_id=req.instance_id,
-            business_id=req.business_id, ref_id=req.ref_id, jump_url=req.jump_url)
+            business_id=req.business_id, ref_id=req.ref_id, jump_url=req.jump_url,
+            process_code=req.process_code, event_id=req.event_id)
+    except PermissionError:
+        raise HTTPException(status_code=403, detail='审批或人员不在授权处理范围') from None
     except (ValueError, KeyError, TypeError):
         raise HTTPException(status_code=409, detail='审批或原扣核验未通过，未确认登记成功') from None
     except Exception:
         # 发生异常可能已有发送占位，调用者应查记录而非换号重发。
         raise HTTPException(status_code=502, detail='登记结果未确认，请核查原单记录') from None
     return {'code': 200, 'data': result}
+
+class TerminalLeaveRequest(ManualAttendanceRequest):
+    observation: str
+
+
+@app.post('/api/leave/release-terminal')
+async def api_release_terminal(req: TerminalLeaveRequest, request: Request):
+    require_attendance_credential(request)
+    corp_id = os.getenv('LEAVEADMIN_ATTENDANCE_CORP_ID', '')
+    if not corp_id:
+        raise HTTPException(status_code=503, detail='终态处理未启用')
+    from leaveadmin.attendance_registration import release_terminal_leave
+    try:
+        result = await release_terminal_leave(corp_id=corp_id, instance_id=req.instance_id,
+            business_id=req.business_id, ref_id=req.ref_id, process_code=req.process_code,
+            event_id=req.event_id, observation=req.observation)
+    except PermissionError:
+        raise HTTPException(status_code=403, detail='审批或人员不在授权处理范围') from None
+    except (ValueError, KeyError, TypeError):
+        raise HTTPException(status_code=409, detail='终态或原扣无法核实，转人工处理') from None
+    except Exception:
+        raise HTTPException(status_code=502, detail='终态返还结果未确认，请核查原单') from None
+    return {'code': 200, 'data': result}
+
 
 
 # ========== 定时任务管理 ==========

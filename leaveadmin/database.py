@@ -1834,8 +1834,9 @@ async def deduct_leave_balance(userid: str, days: float, reason: str, ref_id: st
     return {"ok": True, "balance": new_balance, "message": f"扣减{days}(×100),余额{current}->{new_balance}"}
 
 
-async def refund_leave_balance(userid: str, days: float, reason: str, ref_id: str = "", period: str = None):
-    """原扣检查、退款上限、余额与流水共用写事务。"""
+async def refund_leave_balance(userid: str, days: float, reason: str, ref_id: str = "", period: str = None,
+                               *, terminal_application_id: str = None, terminal_leave_period: str = None):
+    """原扣检查、退款上限、余额与流水共用写事务。终态释放同时锁住假勤发送检查。"""
     if not math.isfinite(days) or days <= 0:
         return {"ok": False, "message": "返还额度必须是大于0的有效数值", "balance": None}
     # 旧查询会strip而流水保留原值；拒绝这类新退款，避免重试漏查已返记录。
@@ -1844,6 +1845,28 @@ async def refund_leave_balance(userid: str, days: float, reason: str, ref_id: st
     period = period or _current_period()
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("BEGIN IMMEDIATE")
+        if terminal_application_id is not None:
+            if not terminal_application_id or not ref_id:
+                raise ValueError('终态返还必须关联原单')
+            cursor = await db.execute(
+                'SELECT 1 FROM future_leave_reservations WHERE TRIM(ref_id)=?', (ref_id,))
+            if await cursor.fetchone():
+                raise ValueError('预占单终态处理需按原预占关联核实')
+            cursor = await db.execute(
+                'SELECT 1 FROM attendance_effect_sends s JOIN attendance_effect_requests r '
+                'USING(corp_id,application_id,revision) WHERE r.application_id=? OR r.predebit_ref=?',
+                (terminal_application_id, ref_id))
+            if await cursor.fetchone():
+                raise ValueError('原单已有假勤发送记录，需走销假或结果核实，不能直接返还')
+            cursor = await db.execute(
+                "SELECT userid,days,created_at FROM balance_transactions WHERE ref_id=? AND action='deduct'",
+                (ref_id,))
+            original = await cursor.fetchall()
+            # 无账期字段的历史流水不能猜跨月归属，自动终态仅处理当期精确原扣。
+            if (len(original) != 1 or original[0][0] != userid or original[0][1] != -days
+                    or not original[0][2] or original[0][2][:7] != period
+                    or terminal_leave_period != period or period != _current_period()):
+                raise ValueError('原扣人员、金额、休假月份或当期账期无法唯一核实')
         existing = await _find_transaction(db, userid, ref_id, "refund")
         if existing:
             if existing["days"] != days:
