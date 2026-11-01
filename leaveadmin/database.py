@@ -21,6 +21,7 @@ async def init_db():
     from leaveadmin.attendance_effects import (
         SCHEMA as attendance_effect_schema, SEND_SCHEMA as attendance_effect_send_schema,
     )
+    from leaveadmin.attendance_cancellation import SCHEMA as attendance_cancel_schema
 
     async with aiosqlite.connect(DB_PATH) as db:
         # WAL模式:读写不互斥,提升并发(持久化,设一次即生效)
@@ -318,6 +319,7 @@ async def init_db():
 
         await db.execute(attendance_effect_schema)
         await db.execute(attendance_effect_send_schema)
+        await db.execute(attendance_cancel_schema)
         await db.commit()
 
 
@@ -1835,7 +1837,8 @@ async def deduct_leave_balance(userid: str, days: float, reason: str, ref_id: st
 
 
 async def refund_leave_balance(userid: str, days: float, reason: str, ref_id: str = "", period: str = None,
-                               *, terminal_application_id: str = None, terminal_leave_period: str = None):
+                               *, terminal_application_id: str = None, terminal_leave_period: str = None,
+                               confirmed_cancellation: tuple = None, expected_period: str = None):
     """原扣检查、退款上限、余额与流水共用写事务。终态释放同时锁住假勤发送检查。"""
     if not math.isfinite(days) or days <= 0:
         return {"ok": False, "message": "返还额度必须是大于0的有效数值", "balance": None}
@@ -1845,6 +1848,25 @@ async def refund_leave_balance(userid: str, days: float, reason: str, ref_id: st
     period = period or _current_period()
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("BEGIN IMMEDIATE")
+        if expected_period is not None:
+            # Employee cancellation owns attendance evidence; Admin still owns the refund ledger.
+            if not ref_id or period != expected_period or expected_period != _current_period():
+                raise ValueError('仅允许当月整单公休返还')
+            cursor = await db.execute('SELECT 1 FROM future_leave_reservations WHERE TRIM(ref_id)=?', (ref_id,))
+            if await cursor.fetchone():
+                raise ValueError('预占记录不在普通整单返还范围')
+            cursor = await db.execute(
+                "SELECT userid,days,created_at FROM balance_transactions WHERE ref_id=? AND action='deduct'", (ref_id,))
+            debits = await cursor.fetchall()
+            if (len(debits) != 1 or debits[0][0] != userid or debits[0][1] != -days
+                    or not debits[0][2] or debits[0][2][:7] != expected_period):
+                raise ValueError('当月原扣或整单金额不匹配')
+        # 取消占位提交后网络调用在事务外；旧退款入口也必须遵守同一原单的取消门。
+        if ref_id and confirmed_cancellation is None:
+            cursor = await db.execute(
+                'SELECT 1 FROM attendance_effect_cancellations WHERE predebit_ref=?', (ref_id,))
+            if await cursor.fetchone():
+                raise ValueError('原单已进入销假，必须走绑定取消确认的退款路径')
         if terminal_application_id is not None:
             if not terminal_application_id or not ref_id:
                 raise ValueError('终态返还必须关联原单')
@@ -1867,10 +1889,45 @@ async def refund_leave_balance(userid: str, days: float, reason: str, ref_id: st
                     or not original[0][2] or original[0][2][:7] != period
                     or terminal_leave_period != period or period != _current_period()):
                 raise ValueError('原扣人员、金额、休假月份或当期账期无法唯一核实')
+        if confirmed_cancellation is not None:
+            if (terminal_application_id is not None or not ref_id
+                    or not isinstance(confirmed_cancellation, tuple) or len(confirmed_cancellation) != 2
+                    or not all(isinstance(v, str) and v.strip() == v and v for v in confirmed_cancellation)):
+                raise ValueError('取消确认必须绑定企业与原申请，不能复用非通过终态路径')
+            cursor = await db.execute(
+                'SELECT userid,predebit_ref,units,period,state FROM attendance_effect_cancellations '
+                'WHERE corp_id=? AND application_id=?', confirmed_cancellation)
+            cancellation = await cursor.fetchone()
+            if (not cancellation or cancellation[:4] != (userid, ref_id, days, period)
+                    or cancellation[4] not in ('cancel_confirmed', 'refunded')
+                    or period != _current_period()):
+                raise ValueError('原假勤未确认取消或取消账期不在当前月')
+            cursor = await db.execute('SELECT 1 FROM future_leave_reservations WHERE TRIM(ref_id)=?', (ref_id,))
+            if await cursor.fetchone():
+                raise ValueError('预占单不能走普通销假返还')
+            cursor = await db.execute(
+                'SELECT userid,action,days,created_at,ref_id FROM balance_transactions '
+                'WHERE TRIM(ref_id) IN (?,?,?)', (ref_id, 'future_apply:'+ref_id, 'future_refund:'+ref_id))
+            rows = await cursor.fetchall()
+            debits = [r for r in rows if r[1] == 'deduct']
+            refunds = [r for r in rows if r[1] == 'refund']
+            if (len(debits) != 1 or len(refunds) > 1 or len(rows) != len(debits) + len(refunds)
+                    or debits[0][0] != userid or debits[0][2] != -days
+                    or not debits[0][3] or debits[0][3][:7] != period or debits[0][4] != ref_id
+                    or any(r[0] != userid or r[2] != days or r[4] != ref_id
+                           or not r[3] or r[3][:7] != period for r in refunds)
+                    or (cancellation[4] == 'refunded' and not refunds)):
+                raise ValueError('销假原扣与退款流水不一致')
         existing = await _find_transaction(db, userid, ref_id, "refund")
         if existing:
             if existing["days"] != days:
                 return {"ok": False, "message": "同一原单的返还额度与已处理记录不一致", "balance": None}
+            if confirmed_cancellation is not None:
+                await db.execute(
+                    "UPDATE attendance_effect_cancellations SET state='refunded',updated_at=? "
+                    'WHERE corp_id=? AND application_id=?',
+                    (datetime.now().isoformat(), *confirmed_cancellation))
+                await db.commit()
             return {"ok": True, "balance": existing["balance_after"], "message": "重复回退已忽略(幂等)", "idempotent": True}
         if ref_id and ref_id.strip():
             cursor = await db.execute(
@@ -1904,6 +1961,11 @@ async def refund_leave_balance(userid: str, days: float, reason: str, ref_id: st
         )
         await _insert_transaction(db, userid, name, "refund", days, current, new_balance, reason, ref_id)
         await _sync_current_balance(db, userid, period, new_balance)
+        if confirmed_cancellation is not None:
+            await db.execute(
+                "UPDATE attendance_effect_cancellations SET state='refunded',updated_at=? "
+                'WHERE corp_id=? AND application_id=?',
+                (now, *confirmed_cancellation))
         await db.commit()
     return {"ok": True, "balance": new_balance, "message": f"回退{days}(×100),余额{current}->{new_balance}"}
 

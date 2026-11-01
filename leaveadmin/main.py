@@ -575,6 +575,39 @@ async def api_leave_refund(req: DeductRequest):
     return {"code": 200 if result.get("ok") else 400, "data": result}
 
 
+class CancellationRefundRequest(BaseModel):
+    userid: str
+    days: float
+    ref_id: str
+    period: str
+    cancellation_id: str
+
+
+@app.post('/api/leave/refund-cancelled')
+async def api_refund_cancelled(req: CancellationRefundRequest, request: Request):
+    """Employee service attests its persisted cancel confirmation; Admin owns ledger checks."""
+    from uuid import UUID
+    from leaveadmin.database import refund_leave_balance
+    secret = os.getenv('LEAVEADMIN_CANCELLATION_AUTH', '')
+    if (not secret or secret == AUTH_PASSWORD or not hmac.compare_digest(
+            request.headers.get('X-Cancellation-Auth', '').encode(), secret.encode())):
+        raise HTTPException(status_code=403, detail='销假返还服务凭据无效')
+    allowed = os.getenv('LEAVEADMIN_CANCELLATION_USERIDS', '').split(',')
+    if req.userid not in allowed:
+        raise HTTPException(status_code=403, detail='不在销假返还范围')
+    try:
+        if not req.ref_id.startswith('employee:'):
+            raise ValueError('非员工页原单')
+        if str(UUID(req.ref_id[9:])) != req.ref_id[9:] or str(UUID(req.cancellation_id)) != req.cancellation_id:
+            raise ValueError('原单或撤销标识格式不符')
+        result = await refund_leave_balance(
+            req.userid, req.days, 'OA整单撤销返还:' + req.cancellation_id, req.ref_id,
+            period=req.period, expected_period=req.period)
+    except ValueError as exc:
+        return {'code': 409, 'data': {'ok': False, 'message': str(exc)}}
+    return {'code': 200 if result.get('ok') else 409, 'data': result}
+
+
 class ResetRequest(BaseModel):
     userid: str
     days: float
