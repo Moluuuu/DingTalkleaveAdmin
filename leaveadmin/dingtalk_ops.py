@@ -659,6 +659,7 @@ async def apply_future_reservations(period: str = None):
     period = period or datetime.now().strftime("%Y-%m")
     reservations = await list_pending_future_reservations(period)
     total = len(reservations)
+    cron_id = await add_cron_run('apply_future_reservations', 'running', f'预占转扣 {period}', total)
     success = 0
     failed = 0
     details = []
@@ -678,12 +679,15 @@ async def apply_future_reservations(period: str = None):
                 failed += 1
                 msg = result.get("message") or "扣减失败"
                 await mark_future_reservation_failed(ref_id, msg)
-                details.append({"userid": r["userid"], "name": r.get("name"), "ok": False, "error": msg})
+                details.append({'ref_id': ref_id, 'userid': r['userid'], 'name': r.get('name'), 'ok': False, 'error': msg})
         except Exception as e:
             failed += 1
             msg = str(e)
             await mark_future_reservation_failed(ref_id, msg)
-            details.append({"userid": r.get("userid"), "name": r.get("name"), "ok": False, "error": msg})
+            details.append({'ref_id': ref_id, 'userid': r.get('userid'), 'name': r.get('name'), 'ok': False, 'error': msg})
+    await update_cron_run(cron_id, 'failed' if failed else 'success',
+                          json.dumps({'period': period, 'details': details}, ensure_ascii=False),
+                          total, success, failed, sum(bool(d.get('skipped')) for d in details))
     if failed > 0:
         await send_notify(
             "下月公休预占扣减异常",

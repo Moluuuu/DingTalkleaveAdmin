@@ -587,7 +587,7 @@ class CancellationRefundRequest(BaseModel):
 async def api_refund_cancelled(req: CancellationRefundRequest, request: Request):
     """Employee service attests its persisted cancel confirmation; Admin owns ledger checks."""
     from uuid import UUID
-    from leaveadmin.database import refund_leave_balance
+    from leaveadmin.database import refund_leave_balance, get_future_reservation_by_ref, cancel_future_reservation
     secret = os.getenv('LEAVEADMIN_CANCELLATION_AUTH', '')
     if (not secret or secret == AUTH_PASSWORD or not hmac.compare_digest(
             request.headers.get('X-Cancellation-Auth', '').encode(), secret.encode())):
@@ -600,9 +600,17 @@ async def api_refund_cancelled(req: CancellationRefundRequest, request: Request)
             raise ValueError('非员工页原单')
         if str(UUID(req.ref_id[9:])) != req.ref_id[9:] or str(UUID(req.cancellation_id)) != req.cancellation_id:
             raise ValueError('原单或撤销标识格式不符')
-        result = await refund_leave_balance(
-            req.userid, req.days, 'OA整单撤销返还:' + req.cancellation_id, req.ref_id,
-            period=req.period, expected_period=req.period)
+        reservation = await get_future_reservation_by_ref(req.ref_id)
+        if reservation is not None:
+            result = await cancel_future_reservation(
+                req.ref_id, 'OA整单撤销返还:' + req.cancellation_id, userid=req.userid,
+                cancellation_period=req.period, cancellation_days=req.days)
+            if result is None:
+                raise ValueError('原预占记录发生变化，未退款')
+        else:
+            result = await refund_leave_balance(
+                req.userid, req.days, 'OA整单撤销返还:' + req.cancellation_id, req.ref_id,
+                period=req.period, expected_period=req.period)
     except ValueError as exc:
         return {'code': 409, 'data': {'ok': False, 'message': str(exc)}}
     return {'code': 200 if result.get('ok') else 409, 'data': result}

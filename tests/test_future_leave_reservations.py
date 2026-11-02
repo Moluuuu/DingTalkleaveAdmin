@@ -204,4 +204,23 @@ def test_apply_future_reservations_deducts_next_month_once(monkeypatch, tmp_path
             bal2 = await (await db.execute("SELECT balance FROM leave_balances WHERE userid='u001' AND period='2026-07'")).fetchone()
             assert bal2[0] == 400
 
+        # Whole cancellation must wait for target month and a proven applied debit.
+        with pytest.raises(ValueError):
+            await database.cancel_future_reservation('ref-apply', userid='u001',
+                cancellation_period='2026-07', cancellation_days=200)
+        monkeypatch.setattr(database, '_current_period', lambda: '2026-07')
+        with pytest.raises(ValueError):
+            await database.cancel_future_reservation('ref-apply', userid='u001',
+                cancellation_period='2026-07', cancellation_days=100)
+        for _ in range(2):
+            refunded = await database.cancel_future_reservation('ref-apply', userid='u001',
+                cancellation_period='2026-07', cancellation_days=200)
+            assert refunded['ok']
+        async with database.aiosqlite.connect(db_path) as db:
+            balance = await (await db.execute("SELECT balance FROM leave_balances WHERE userid='u001' AND period='2026-07'")).fetchone()
+            refunds = await (await db.execute("SELECT COUNT(*) FROM balance_transactions WHERE action='refund' AND ref_id='future_apply:ref-apply'")).fetchone()
+            assert balance[0] == 600 and refunds[0] == 1
+        runs = await database.get_cron_runs()
+        assert any(r['task_type']=='apply_future_reservations' and r['status']=='success' for r in runs)
+
     asyncio.run(scenario())

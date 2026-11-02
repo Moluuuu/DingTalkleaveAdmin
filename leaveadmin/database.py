@@ -1546,7 +1546,8 @@ async def create_future_reservation(userid: str, name: str, days: float, leave_s
     return {"ok": True, "idempotent": False, "target_period": target_period, "reserved": days, "message": "已记录为下月公休预占"}
 
 
-async def cancel_future_reservation(ref_id: str, reason: str = "", *, expected_status: str = None, userid: str = None):
+async def cancel_future_reservation(ref_id: str, reason: str = "", *, expected_status: str = None, userid: str = None,
+                                    cancellation_period: str = None, cancellation_days: float = None):
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("BEGIN IMMEDIATE")
         db.row_factory = aiosqlite.Row
@@ -1558,6 +1559,13 @@ async def cancel_future_reservation(ref_id: str, reason: str = "", *, expected_s
         if userid is not None and existing["userid"] != userid:
             return {"ok": False, "message": "预占人员与请求不一致"}
         status = existing["status"]
+        if cancellation_period is not None:
+            if (cancellation_period != _current_period() or existing['target_period'] != cancellation_period
+                    or cancellation_days is None or not math.isfinite(cancellation_days)
+                    or cancellation_days <= 0 or existing['days'] != cancellation_days):
+                raise ValueError('销假月份或原预占金额不符')
+            if status not in ('applied', 'cancelled') or not existing.get('applied_transaction_id'):
+                raise ValueError('本单转扣未确认，禁止销假返还')
         if status == "cancelled":
             return {"ok": True, "idempotent": True, "mode": "future", "status": "cancelled", "message": "预占已取消(幂等)"}
         if expected_status is not None and status != expected_status:
