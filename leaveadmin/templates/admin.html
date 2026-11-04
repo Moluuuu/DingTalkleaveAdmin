@@ -337,10 +337,11 @@ input, select { font-family:inherit; }
     <div class="future-section">
       <div class="future-header">
         <div class="future-title">
-          <h3>次月预扣减情况</h3>
-          <p>月底提交下月公休时会先进入这里，月初额度发放后20分钟自动扣减。</p>
+          <h3>公休预占与转扣</h3>
+          <p>选择月份查看预占及失败原因。补跑只处理所选失败原单，不重新发放月度额度。</p>
         </div>
         <div class="future-actions">
+          <label>月份 <input type="month" id="futurePeriodFilter" onchange="loadFutureReservations()"></label>
           <button class="btn-default" onclick="loadFutureReservations()">刷新预扣减</button>
         </div>
       </div>
@@ -1928,7 +1929,9 @@ function renderDaysX100(v) {
 }
 
 function loadFutureReservations() {
-  api('/api/future-reservations').then(function(res){
+  var filter = document.getElementById('futurePeriodFilter');
+  if (!filter.value) filter.value = new Intl.DateTimeFormat('sv-SE', {timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit'}).format(new Date());
+  api('/api/future-reservations?period='+encodeURIComponent(filter.value)).then(function(res){
     if (res.code !== 200) return;
     var data = res.data || {};
     var summary = data.summary || {};
@@ -1938,7 +1941,7 @@ function loadFutureReservations() {
     document.getElementById('futurePendingDays').textContent = renderDaysX100(summary.pending_days || 0);
     document.getElementById('futureFailedCount').textContent = (summary.failed_count || 0);
     if (!rows.length) {
-      document.getElementById('futureReservationsTbody').innerHTML = '<tr><td colspan="7" style="text-align:center;color:#999">暂无次月预扣减记录</td></tr>';
+      document.getElementById('futureReservationsTbody').innerHTML = '<tr><td colspan="7" style="text-align:center;color:#999">该月份暂无预占记录</td></tr>';
       return;
     }
     document.getElementById('futureReservationsTbody').innerHTML = rows.map(function(r){
@@ -1949,13 +1952,28 @@ function loadFutureReservations() {
         '<td>'+escapeHtml(r.dept_name || '-')+'</td>'+
         '<td>'+escapeHtml(r.leave_start_date || '-')+'</td>'+
         '<td class="col-num">'+renderDaysX100(r.days)+'</td>'+
-        '<td style="color:'+color+';font-weight:600">'+futureStatusLabel(status)+'</td>'+
+        '<td style="color:'+color+';font-weight:600">'+futureStatusLabel(status)+(status==='failed'?'<div>'+escapeHtml(r.error_msg || '原因待核实')+'</div><button type="button" class="btn-default future-retry" data-ref="'+escapeHtml(r.ref_id)+'" data-period="'+escapeHtml(data.target_period)+'">核实并补跑</button>':'')+'</td>'+
         '<td style="font-family:monospace;font-size:12px">'+escapeHtml(r.ref_id || '-')+'</td>'+
         '<td>'+fmtDate(r.created_at)+'</td>'+
       '</tr>';
     }).join('');
   });
 }
+
+document.getElementById('futureReservationsTbody').addEventListener('click', async function(event) {
+  var button = event.target.closest('.future-retry');
+  if (!button || button.disabled) return;
+  if (!confirm('请先确认当月额度已发放、原审批仍有效。仅对该失败预占核实补扣，不会重新发放额度。继续？')) return;
+  button.disabled = true;
+  try {
+    var result = await api('/api/future-reservations/retry', 'POST', {ref_id:button.dataset.ref, period:button.dataset.period});
+    if (result.code !== 200 || !result.data || !result.data.ok) throw new Error((result.data || {}).message || '补跑未确认');
+    toast(result.data.skipped ? '原单已处理，无重复扣减' : '原单补扣完成', 'success');
+    loadFutureReservations();
+  } catch (error) { toast(error.message || '结果未确认，请刷新核实原单', 'error'); }
+  finally { button.disabled = false; }
+});
+
 
 function saveRule(mt) {
   var data = {};

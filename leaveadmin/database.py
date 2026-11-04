@@ -1692,7 +1692,7 @@ async def list_future_reservations(target_period: str = None, status: str = None
     return {"target_period": target_period, "summary": summary, "rows": rows}
 
 
-async def apply_future_reservation(ref_id: str, target_period: str):
+async def apply_future_reservation(ref_id: str, target_period: str, *, retry_failed: bool = False):
     """锁内重查预占，实扣与applied状态一次提交。"""
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("BEGIN IMMEDIATE")
@@ -1704,13 +1704,19 @@ async def apply_future_reservation(ref_id: str, target_period: str):
         r = dict(row)
         if r["target_period"] != target_period:
             return {"ok": False, "message": "预占目标月份不一致"}
+        if retry_failed and target_period != _current_period():
+            return {'ok': False, 'message': '仅允许补跑当月预占，未执行扣减'}
         if r["status"] in ("cancelled", "applied"):
             return {"ok": True, "skipped": True, "status": r["status"], "message": "预占已处理，跳过"}
-        if r["status"] != "pending":
+        if r['status'] != ('failed' if retry_failed else 'pending'):
             return {"ok": False, "message": "预占非待处理状态，需核对后处理"}
         apply_ref = f"future_apply:{ref_id.strip()}"
         if await _find_transaction(db, r["userid"], apply_ref, "deduct"):
             return {"ok": False, "message": "待处理预占已有实扣流水，需核对原扣，未再次扣减"}
+        if retry_failed:
+            cursor = await db.execute('SELECT 1 FROM leave_balances WHERE userid=? AND period=?', (r['userid'], target_period))
+            if not await cursor.fetchone():
+                return {'ok': False, 'message': '当月余额尚未建立，请先核实月初发放；补跑不会代替发放'}
         bal = await _carryover_in_transaction(db, r["userid"], target_period)
         current = bal["balance"]
         if current < r["days"]:

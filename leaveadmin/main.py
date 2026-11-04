@@ -13,7 +13,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Optional, Any
 from leaveadmin.env import load_dotenv, project_root, admin_password
 
@@ -641,6 +641,28 @@ async def api_future_reservations(period: str = None, status: str = None, limit:
     """查看次月/指定月份公休预占明细。默认展示下个月全部状态。"""
     data = await list_future_reservations(period, status, limit)
     return {"code": 200, "data": data}
+
+class RetryFutureReservation(BaseModel):
+    ref_id: str = Field(min_length=1, max_length=200)
+    period: str = Field(pattern=r'^\d{4}-\d{2}$')
+
+
+@app.post('/api/future-reservations/retry')
+async def api_retry_future_reservation(req: RetryFutureReservation):
+    from .database import apply_future_reservation, add_cron_run, update_cron_run
+    run_id = await add_cron_run('apply_future_reservations', 'running', '单笔失败预占补跑', 1)
+    try:
+        result = await apply_future_reservation(req.ref_id, req.period, retry_failed=True)
+    except Exception:
+        await update_cron_run(run_id, 'failed', '单笔补跑异常，请核实原单；未自动重试')
+        raise
+    await update_cron_run(run_id, 'success' if result.get('ok') else 'failed',
+                          json.dumps({'ref_id': req.ref_id, 'period': req.period, 'result': result}, ensure_ascii=False),
+                          total=1, success=int(bool(result.get('ok') and not result.get('skipped'))),
+                          failed=int(not result.get('ok')), skipped=int(bool(result.get('skipped'))))
+    return JSONResponse(status_code=200 if result.get('ok') else 409,
+                        content={'code': 200 if result.get('ok') else 409, 'data': result})
+
 
 
 @app.get("/api/leave/all")
