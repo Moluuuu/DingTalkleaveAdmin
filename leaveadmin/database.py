@@ -1425,12 +1425,36 @@ def _add_month(period: str, months: int = 1) -> str:
     return f"{year:04d}-{month:02d}"
 
 
+def _special_month_index(month: int, special_months):
+    """返回连续特殊期内的从零开始序号，跨年月份按日历顺序计算。"""
+    if month not in special_months:
+        return None
+    index = 0
+    while index < len(special_months) - 1 and (month - index - 2) % 12 + 1 in special_months:
+        index += 1
+    return index
+
+
+def _is_special_leave_window(current_period: str, target_period: str, special_months=None) -> bool:
+    if special_months is None:
+        import yaml
+        constants_path = Path(os.getenv("LEAVEADMIN_CONSTANTS", str(PROJECT_ROOT / "constants.yaml"))).resolve()
+        with open(constants_path, "r", encoding="utf-8") as f:
+            special_months = set(yaml.safe_load(f)["special_months"])
+    current_index = _special_month_index(int(current_period.split("-")[1]), special_months)
+    target_index = _special_month_index(int(target_period.split("-")[1]), special_months)
+    return (
+        current_index is not None and target_index is not None
+        and _add_month(current_period, -current_index) == _add_month(target_period, -target_index)
+    )
+
+
 def parse_leave_start_date(value, now: datetime = None):
     """解析宜搭传入的休假开始日期。
 
     value 可以是毫秒时间戳(如 1782835200000)或 YYYY-MM-DD 字符串。
     按服务器本地日期语义解析，只取日期，不用 UTC 日期，避免日期被转成前一天。
-    返回 {date, target_period, mode}: mode=current/next/unsupported/missing。
+    返回 {date, target_period, mode}: mode=current/next/special_window/unsupported/missing。
     """
     if value is None or value == "":
         return {"mode": "missing", "date": None, "target_period": _current_period()}
@@ -1455,6 +1479,8 @@ def parse_leave_start_date(value, now: datetime = None):
         mode = "current"
     elif target_period == next_period:
         mode = "next"
+    elif _is_special_leave_window(current_period, target_period):
+        mode = "special_window"
     else:
         mode = "unsupported"
     return {"mode": mode, "date": leave_date, "target_period": target_period, "current_period": current_period, "next_period": next_period}
@@ -1860,11 +1886,20 @@ async def refund_leave_balance(userid: str, days: float, reason: str, ref_id: st
     if ref_id and ref_id != ref_id.strip():
         return {"ok": False, "message": "原单标识不能带首尾空白，请核对原单", "balance": None}
     period = period or _current_period()
+    # 原扣账期：特殊期退款落到池的当前月行时，用它校验原扣与原假勤记录。
+    original_period = expected_period if expected_period is not None else period
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("BEGIN IMMEDIATE")
         if expected_period is not None:
             # Employee cancellation owns attendance evidence; Admin still owns the refund ledger.
-            if not ref_id or period != expected_period or expected_period != _current_period():
+            if not ref_id:
+                raise ValueError('仅允许当月整单公休返还')
+            if expected_period != _current_period():
+                # 特殊期共用一个额度池：跨月撤销退到池的当前月行，而不是原扣月份行。
+                if not _is_special_leave_window(_current_period(), expected_period):
+                    raise ValueError('仅允许当月整单公休返还')
+                period = _current_period()
+            elif period != expected_period:
                 raise ValueError('仅允许当月整单公休返还')
             cursor = await db.execute('SELECT 1 FROM future_leave_reservations WHERE TRIM(ref_id)=?', (ref_id,))
             if await cursor.fetchone():
@@ -1912,7 +1947,7 @@ async def refund_leave_balance(userid: str, days: float, reason: str, ref_id: st
                 'SELECT userid,predebit_ref,units,period,state FROM attendance_effect_cancellations '
                 'WHERE corp_id=? AND application_id=?', confirmed_cancellation)
             cancellation = await cursor.fetchone()
-            if (not cancellation or cancellation[:4] != (userid, ref_id, days, period)
+            if (not cancellation or cancellation[:4] != (userid, ref_id, days, original_period)
                     or cancellation[4] not in ('cancel_confirmed', 'refunded')
                     or period != _current_period()):
                 raise ValueError('原假勤未确认取消或取消账期不在当前月')
@@ -1927,7 +1962,7 @@ async def refund_leave_balance(userid: str, days: float, reason: str, ref_id: st
             refunds = [r for r in rows if r[1] == 'refund']
             if (len(debits) != 1 or len(refunds) > 1 or len(rows) != len(debits) + len(refunds)
                     or debits[0][0] != userid or debits[0][2] != -days
-                    or not debits[0][3] or debits[0][3][:7] != period or debits[0][4] != ref_id
+                    or not debits[0][3] or debits[0][3][:7] != original_period or debits[0][4] != ref_id
                     or any(r[0] != userid or r[2] != days or r[4] != ref_id
                            or not r[3] or r[3][:7] != period for r in refunds)
                     or (cancellation[4] == 'refunded' and not refunds)):

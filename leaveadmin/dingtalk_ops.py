@@ -24,6 +24,7 @@ from leaveadmin.database import (
     list_pending_future_reservations, apply_future_reservation, mark_future_reservation_failed,
     update_employee_hired_date, _add_month, _current_period, needs_hourly_initialization,
     prepare_hourly_monthly_resets, apply_hourly_monthly_reset, mark_hourly_monthly_reset_failed,
+    _special_month_index, _is_special_leave_window, _insert_transaction, _sync_current_balance,
     DB_PATH,
 )
 
@@ -76,35 +77,45 @@ def annual_reset_days_for_employee(emp: dict):
     return ANNUAL_LUMP_SUM_DEPT_DAYS.get(_dept_name(emp))
 
 
-async def carryover_balance_if_missing(userid: str, name: str = "", period: str = None, reason_prefix: str = "月度结转"):
-    """若指定 period 无 leave_balances 行，从最近月份继承余额建当月行（惰性结转）。
-
-    特殊政策部门(国网/骑手/蔬果)不参与月初发放，月度结转保证当月有行，
-    否则 deduct/check 会看到余额 0，误报"余额不足: 当前0天"。
-    返回 True=已结转，False=当月已有行或完全无历史（无历史时建 0 行避免空行）。
-    """
+async def carryover_balance_if_missing(userid: str, name: str = "", period: str = None, reason_prefix: str = "月度结转", reason_scope: str = "特殊部门"):
+    """缺少当月行时继承最近月份余额；余额、月份标签、镜像和流水原子提交。"""
     period = period or _current_period()
-    existing = await get_leave_balance(userid, period)
-    if existing.get("name"):
-        return False  # 当月已有行，不覆盖
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        cursor = await db.execute(
+            "SELECT balance FROM leave_balances WHERE userid=? AND period=?", (userid, period)
+        )
+        existing = await cursor.fetchone()
+        if existing is not None:
+            await db.execute(
+                "UPDATE leave_balances SET month_type=? WHERE userid=? AND period=?",
+                (_target_month_type(period), userid, period),
+            )
+            await db.commit()
+            return False
 
-    carry = 0.0
-    carry_from = None
-    for back in range(1, 13):
-        prev_period = _add_month(period, -back)
-        prev = await get_leave_balance(userid, prev_period)
-        if prev.get("name"):
-            carry = prev["balance"]
-            carry_from = prev_period
-            break
-
-    nm = name or existing.get("name") or userid
-    if carry_from:
-        await set_leave_balance_abs(userid, carry, nm, f"特殊部门{reason_prefix}({carry_from})", "carryover", period=period)
-    else:
-        # 完全无历史：建 0 行，保证后续 deduct/check 有行可查
-        await set_leave_balance_abs(userid, 0.0, nm, f"特殊部门{reason_prefix}(无历史)", "carryover", period=period)
-    await update_employee_balance(userid, round(carry / 100, 2))
+        cursor = await db.execute(
+            "SELECT balance, period FROM leave_balances "
+            "WHERE userid=? AND period>=? AND period<? AND COALESCE(name, '')<>'' "
+            "ORDER BY period DESC LIMIT 1",
+            (userid, _add_month(period, -12), period),
+        )
+        previous = await cursor.fetchone()
+        carry = previous[0] if previous else 0.0
+        carry_from = previous[1] if previous else "无历史"
+        nm = name or userid
+        now = datetime.now().isoformat()
+        await db.execute(
+            "INSERT INTO leave_balances (userid, name, balance, period, month_type, updated_at, created_at) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (userid, nm, carry, period, _target_month_type(period), now, now),
+        )
+        await _insert_transaction(
+            db, userid, nm, "carryover", carry, 0.0, carry,
+            f"{reason_scope}{reason_prefix}({carry_from})",
+        )
+        await _sync_current_balance(db, userid, period, carry)
+        await db.commit()
     return True
 
 
@@ -244,17 +255,10 @@ async def fetch_user_detail(token: str, userid: str):
 
 
 async def init_employee_balance(userid: str, category: str, default_quota: float, hired_date: str = None, name: str = ""):
-    """为新入职员工初始化当月公休额度。
-
-    规则:
-    - 小时工: default_quota 天（通常5天）
-    - 其他员工:
-      - 当月10号前入职: default_quota / 2 天
-      - 当月10号及之后入职: 0 天
-    - hired_date 为空时按0天处理（安全兜底）
-    """
+    """初始化新员工当月额度；特殊期入职按剩余月份折算，其余沿用入职日规则。"""
     period = _current_period_sync()
     hired_date = _normalize_hired_date(hired_date)
+    hire_dt = None
     if hired_date:
         try:
             hire_dt = datetime.fromisoformat(hired_date)
@@ -264,8 +268,18 @@ async def init_employee_balance(userid: str, category: str, default_quota: float
     else:
         day_of_month = 99  # 未知日期，不给额度
 
-    if category == "hourly":
-        days = default_quota  # 小时工始终给足
+    special_index = _special_month_index(hire_dt.month, SPECIAL_MONTHS) if hire_dt else None
+    if special_index is not None:
+        # 迟同步场景按"入职月与当前月较晚者"折算，避免 11 月入职、12 月才同步却拿满 3 个月剩余额度。
+        current_index = _special_month_index(int(period.split("-")[1]), SPECIAL_MONTHS)
+        if current_index is not None:
+            special_index = max(special_index, current_index)
+    emp = await get_employee_by_userid(userid)
+    if special_index is not None and not is_cron_adjust_excluded(emp or {}):
+        normal_days = await get_rule_days("normal", category)
+        days = normal_days * (len(SPECIAL_MONTHS) - special_index - 1) + 4
+    elif category == "hourly":
+        days = default_quota  # 普通月或特殊政策部门沿用原规则
     elif day_of_month < 10:
         days = default_quota / 2.0
     else:
@@ -420,10 +434,16 @@ async def _pull_active_contacts(upsert: bool = True):
                         if should_init:
                             init_target_count += 1
                             try:
+                                hired_date = None
+                                if datetime.now().month in SPECIAL_MONTHS and not is_cron_adjust_excluded(emp):
+                                    stored = await get_employee_by_userid(userid)
+                                    hired_date = (stored or {}).get("hired_date") or await fetch_user_detail(token, userid)
+                                    if hired_date:
+                                        await update_employee_hired_date(userid, hired_date)
                                 initialized_days = await init_employee_balance(
                                     userid, category,
                                     5 if not is_cron_adjust_excluded(emp) else default_quota,
-                                    None, name
+                                    hired_date, name
                                 )
                                 if initialized_days > 0:
                                     init_count += 1
@@ -567,10 +587,17 @@ def _is_special_policy_employee(emp: dict) -> bool:
     return is_cron_adjust_excluded(emp or {})
 
 
+def _uses_current_leave_balance(parsed: dict) -> bool:
+    return parsed["mode"] in ("missing", "current", "special_window") or (
+        parsed["mode"] == "next"
+        and _is_special_leave_window(parsed["current_period"], parsed["target_period"], SPECIAL_MONTHS)
+    )
+
+
 async def check_leave_balance_with_future(userid: str, days: float, period: str = None, leave_start_date=None):
     """公休余额校验：当前月走现有余额，下月走预占额度校验。"""
     parsed = parse_leave_start_date(leave_start_date)
-    if parsed["mode"] in ("missing", "current"):
+    if _uses_current_leave_balance(parsed):
         result = await check_leave_balance(userid, days, period)
         result["mode"] = "current"
         return result
@@ -610,7 +637,7 @@ async def check_leave_balance_with_future(userid: str, days: float, period: str 
 async def deduct_leave_balance_with_future(userid: str, days: float, reason: str, ref_id: str = "", leave_start_date=None):
     """公休扣减：当前月直接扣，下月写预占 reservation。"""
     parsed = parse_leave_start_date(leave_start_date)
-    if parsed["mode"] in ("missing", "current"):
+    if _uses_current_leave_balance(parsed):
         return await deduct_leave_balance(userid, days, reason, ref_id)
     if parsed["mode"] != "next":
         return {"ok": False, "mode": "unsupported", "message": "仅支持提交当前月或下个月开始的公休", "target_period": parsed.get("target_period")}
@@ -931,26 +958,80 @@ async def send_notify(title: str, content: str):
         return False
 
 
+async def _apply_monthly_quota(emp: dict, quota: float, period: str, month_type: str, batch_id: str, absolute: bool = False):
+    """月度余额、镜像和幂等流水同事务提交，避免重跑或并发时重复发放。"""
+    userid = emp["userid"]
+    name = emp.get("name") or userid
+    ref_id = f"monthly_assign:{month_type}:{period}:{userid}"
+    reason = f"月初发放({month_type})重置为{quota}天" if absolute else f"月初发放({month_type})+{quota}天"
+    log_id = await add_quota_log({
+        "batch_id": batch_id, "userid": userid, "name": name,
+        "reason": reason, "operator": "cron", "status": "pending",
+    })
+    try:
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute("BEGIN IMMEDIATE")
+            cursor = await db.execute(
+                "SELECT 1 FROM balance_transactions WHERE userid=? AND ref_id=? AND action='monthly' LIMIT 1",
+                (userid, ref_id),
+            )
+            if await cursor.fetchone() is not None:
+                await db.rollback()
+                await update_quota_log_status(log_id, "skipped")
+                return False
+            cursor = await db.execute(
+                "SELECT balance FROM leave_balances WHERE userid=? AND period=?", (userid, period)
+            )
+            row = await cursor.fetchone()
+            old_x100 = float(row[0] or 0) if row else 0.0
+            new_x100 = round(quota * 100 if absolute else old_x100 + quota * 100, 2)
+            delta_x100 = round(new_x100 - old_x100, 2)
+            now = datetime.now().isoformat()
+            await db.execute(
+                "INSERT INTO leave_balances (userid, name, balance, period, month_type, updated_at, created_at) "
+                "VALUES (?,?,?,?,?,?,?) ON CONFLICT(userid, period) DO UPDATE SET "
+                "balance=excluded.balance, name=excluded.name, month_type=excluded.month_type, updated_at=excluded.updated_at",
+                (userid, name, new_x100, period, month_type, now, now),
+            )
+            await _insert_transaction(
+                db, userid, name, "monthly", delta_x100, old_x100, new_x100, reason, ref_id,
+            )
+            await _sync_current_balance(db, userid, period, new_x100)
+            await db.execute(
+                "UPDATE quota_logs SET old_value=?, new_value=?, delta=?, status='success' WHERE id=?",
+                (round(old_x100 / 100, 2), round(new_x100 / 100, 2), round(delta_x100 / 100, 2), log_id),
+            )
+            await db.commit()
+        return True
+    except Exception as e:
+        await update_quota_log_status(log_id, "failed", str(e))
+        raise
+
+
 async def batch_monthly_assign(month_type="normal"):
-    """月初批量处理：小时工绝对重置为5天且按月幂等，其他人员沿用原累加规则。"""
+    """特殊期首月覆盖、延续月结转；普通月小时工重置5天，其他人员累加。"""
     employees = await get_all_employees()
     period = _current_period()
+    special_index = _special_month_index(int(period.split("-")[1]), SPECIAL_MONTHS)
+    month_type = _target_month_type(period)
 
     batch_id = f"monthly_{uuid.uuid4().hex}"
     snap_count = await create_balance_snapshot(batch_id, "pre_monthly")
     print(f"[Batch] 已生成操作前快照: {snap_count}人")
     cron_id = await add_cron_run("monthly_assign", "running", f"批量发放 {month_type}")
 
-    hourly_employees = [
-        emp for emp in employees
-        if emp.get("category") == "hourly" and not is_cron_adjust_excluded(emp)
-    ]
-    try:
-        hourly_plan = await prepare_hourly_monthly_resets(period, batch_id, hourly_employees)
-    except Exception as e:
-        await update_cron_run(cron_id, "failed", f"小时工重置名单准备失败: {e}", len(employees), 0, 1, 0)
-        raise
-    hourly_resets = hourly_plan["rows"]
+    hourly_resets = []
+    if special_index is None:
+        hourly_employees = [
+            emp for emp in employees
+            if emp.get("category") == "hourly" and not is_cron_adjust_excluded(emp)
+        ]
+        try:
+            hourly_plan = await prepare_hourly_monthly_resets(period, batch_id, hourly_employees)
+        except Exception as e:
+            await update_cron_run(cron_id, "failed", f"小时工重置名单准备失败: {e}", len(employees), 0, 1, 0)
+            raise
+        hourly_resets = hourly_plan["rows"]
     hourly_reset_userids = {row["userid"] for row in hourly_resets}
 
     total = len({emp["userid"] for emp in employees} | hourly_reset_userids)
@@ -975,41 +1056,39 @@ async def batch_monthly_assign(month_type="normal"):
             await mark_hourly_monthly_reset_failed(period, reset["userid"], str(e))
 
     for emp in employees:
-        if is_cron_adjust_excluded(emp):
-            # 特殊政策部门不发放，但必须结转上月余额建当月行，否则当月无行
-            # 导致 deduct/check 误报"余额不足: 当前0天"。
+        excluded = is_cron_adjust_excluded(emp)
+        if excluded or (special_index is not None and special_index > 0):
             try:
-                await carryover_balance_if_missing(emp["userid"], emp.get("name") or "", reason_prefix="月度结转")
-                skipped += 1
+                created = await carryover_balance_if_missing(
+                    emp["userid"], emp.get("name") or "", period=period,
+                    reason_prefix="月度结转" if excluded else "特殊期结转",
+                    reason_scope="特殊部门" if excluded else "",
+                )
+                if created and not excluded:
+                    success += 1
+                else:
+                    skipped += 1
             except Exception as e:
                 failed += 1
                 fail_detail.append(f"{emp['name']}: 结转失败 {e}")
             continue
         category = emp["category"]
-        if category == "hourly":
-            # 首次运行后入职的小时工已在入职同步中获得5天，不加入重跑名单。
+        if category == "hourly" and special_index is None:
+            # 首次运行后入职的小时工不加入普通月重跑名单。
             if emp["userid"] not in hourly_reset_userids:
                 skipped += 1
             continue
-        delta = await get_rule_days(month_type, category)
-        if delta == 0:
+        quota = await get_rule_days(month_type, category)
+        if quota == 0 and special_index is None:
             skipped += 1
             continue
 
         try:
-            current = await query_balance(None, emp["userid"])
-            new_balance = current + delta
-
-            log_id = await add_quota_log({
-                "batch_id": batch_id, "userid": emp["userid"], "name": emp["name"],
-                "old_value": current, "new_value": new_balance, "delta": delta,
-                "reason": f"月初发放({month_type})+{delta}天", "operator": "cron", "status": "pending"
-            })
-
-            await set_leave_balance_abs(emp["userid"], round(new_balance * 100, 2), emp["name"], f"月初发放({month_type})+{delta}天", "monthly")
-            await update_employee_balance(emp["userid"], new_balance)
-            await update_quota_log_status(log_id, "success")
-            success += 1
+            applied = await _apply_monthly_quota(emp, quota, period, month_type, batch_id, absolute=special_index == 0)
+            if applied:
+                success += 1
+            else:
+                skipped += 1
         except Exception as e:
             failed += 1
             fail_detail.append(f"{emp['name']}: {str(e)}")

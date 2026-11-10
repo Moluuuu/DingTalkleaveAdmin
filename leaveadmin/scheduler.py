@@ -101,7 +101,8 @@ def run_task(task_id, task_type, task_name, config):
             month_type = cfg.get("month_type", "auto")
             if month_type == "auto":
                 month = datetime.now().month
-                month_type = "special" if month in (12, 1, 2) else "normal"
+                from leaveadmin.dingtalk_ops import SPECIAL_MONTHS  # 与额度规则同源，避免二次硬编码
+                month_type = "special" if month in SPECIAL_MONTHS else "normal"
             call_api(f"/api/batch-monthly?month_type={month_type}", "POST")
         elif task_type == "apply_future_reservations":
             call_api("/api/apply-future-reservations", "POST")

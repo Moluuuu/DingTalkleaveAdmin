@@ -26,7 +26,7 @@ quota_rules:
     other: 0
     me: 0
 
-special_months: [12, 1, 2]
+special_months: [11, 12, 1, 2]
 
 rate_limit:
   request_interval: 0.3
