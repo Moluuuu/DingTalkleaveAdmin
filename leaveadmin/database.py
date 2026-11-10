@@ -1907,8 +1907,11 @@ async def refund_leave_balance(userid: str, days: float, reason: str, ref_id: st
             cursor = await db.execute(
                 "SELECT userid,days,created_at FROM balance_transactions WHERE ref_id=? AND action='deduct'", (ref_id,))
             debits = await cursor.fetchall()
+            debit_month = debits[0][2][:7] if debits and debits[0][2] else ''
+            # 特殊期内原扣月份可能早于休假月份（11 月扣、1 月休假），同一额度池内按池当前行退款。
+            debit_in_pool = bool(debit_month) and _is_special_leave_window(expected_period, debit_month)
             if (len(debits) != 1 or debits[0][0] != userid or debits[0][1] != -days
-                    or not debits[0][2] or debits[0][2][:7] != expected_period):
+                    or not debit_month or (debit_month != expected_period and not debit_in_pool)):
                 raise ValueError('当月原扣或整单金额不匹配')
         # 取消占位提交后网络调用在事务外；旧退款入口也必须遵守同一原单的取消门。
         if ref_id and confirmed_cancellation is None:
