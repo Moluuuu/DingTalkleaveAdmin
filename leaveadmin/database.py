@@ -147,9 +147,11 @@ async def init_db():
             ("special", "other", 0),
             ("special", "me", 0),
         ]
+        has_kind = await _has_quota_rules_kind(db)
+        kind_column, kind_value = (", kind", ", 'public'") if has_kind else ("", "")
         for mt, cat, days in defaults:
             await db.execute(
-                "INSERT OR IGNORE INTO quota_rules (month_type, category, days, updated_at) VALUES (?,?,?,?)",
+                f"INSERT OR IGNORE INTO quota_rules (month_type, category, days, updated_at{kind_column}) VALUES (?,?,?,?{kind_value})",
                 (mt, cat, days, datetime.now().isoformat())
             )
 
@@ -348,6 +350,26 @@ async def _leave_balance_kind_clause(db, kind: str = "public", column: str = "ki
     """
     if await _has_leave_balance_kind(db):
         return f" AND {column}=?", (kind,)
+    return "", ()
+
+
+async def _leave_balance_insert_parts(db):
+    """实时探测余额表，兼容旧主键及无 kind 默认值的多假种主键。"""
+    if await _has_leave_balance_kind(db):
+        return ", kind", ", 'public'", "userid, period, kind"
+    return "", "", "userid, period"
+
+
+async def _has_quota_rules_kind(db) -> bool:
+    cursor = await db.execute("PRAGMA table_info(quota_rules)")
+    rows = await cursor.fetchall()
+    return any(row[1] == "kind" for row in rows)
+
+
+async def _quota_rules_kind_clause(db):
+    """实时探测规则表，迁移后只操作公休规则，旧库保持原行为。"""
+    if await _has_quota_rules_kind(db):
+        return " AND kind=?", ("public",)
     return "", ()
 
 
@@ -708,10 +730,11 @@ async def rollback_snapshot(batch_id: str, operator: str = "rollback"):
 
                 # 恢复权威余额 leave_balances
                 if has_rec:
-                    await db.execute("""
-                        INSERT INTO leave_balances (userid, name, balance, period, updated_at, created_at)
-                        VALUES (?,?,?,?,?,?)
-                        ON CONFLICT(userid, period) DO UPDATE SET
+                    kind_column, kind_value, conflict_target = await _leave_balance_insert_parts(db)
+                    await db.execute(f"""
+                        INSERT INTO leave_balances (userid, name, balance, period, updated_at, created_at{kind_column})
+                        VALUES (?,?,?,?,?,?{kind_value})
+                        ON CONFLICT({conflict_target}) DO UPDATE SET
                             balance=excluded.balance, name=excluded.name, updated_at=excluded.updated_at
                     """, (uid, name, target_bal_x100, snapshot_period, now_iso, now_iso))
                 else:
@@ -991,10 +1014,11 @@ async def set_leave_balance_abs(userid: str, balance_x100: float, name: str = ""
     nm = name or old["name"] or userid
     new_x100 = round(balance_x100, 2)
     async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("""
-            INSERT INTO leave_balances (userid, name, balance, period, updated_at, created_at)
-            VALUES (?,?,?,?,?,?)
-            ON CONFLICT(userid, period) DO UPDATE SET
+        kind_column, kind_value, conflict_target = await _leave_balance_insert_parts(db)
+        await db.execute(f"""
+            INSERT INTO leave_balances (userid, name, balance, period, updated_at, created_at{kind_column})
+            VALUES (?,?,?,?,?,?{kind_value})
+            ON CONFLICT({conflict_target}) DO UPDATE SET
                 balance=excluded.balance, name=excluded.name, updated_at=excluded.updated_at
         """, (userid, nm, new_x100, period, datetime.now().isoformat(), datetime.now().isoformat()))
         await db.commit()
@@ -1220,7 +1244,8 @@ async def get_cron_runs(limit: int = 30):
 async def get_quota_rules():
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
-        cursor = await db.execute("SELECT * FROM quota_rules")
+        kind_sql, kind_params = await _quota_rules_kind_clause(db)
+        cursor = await db.execute("SELECT * FROM quota_rules WHERE 1=1" + kind_sql, kind_params)
         rows = await cursor.fetchall()
         result = {"normal": {}, "special": {}}
         for r in rows:
@@ -1230,18 +1255,20 @@ async def get_quota_rules():
 
 async def update_quota_rule(month_type: str, category: str, days: int):
     async with aiosqlite.connect(DB_PATH) as db:
+        kind_sql, kind_params = await _quota_rules_kind_clause(db)
         await db.execute(
-            "UPDATE quota_rules SET days=?, updated_at=? WHERE month_type=? AND category=?",
-            (days, datetime.now().isoformat(), month_type, category)
+            "UPDATE quota_rules SET days=?, updated_at=? WHERE month_type=? AND category=?" + kind_sql,
+            (days, datetime.now().isoformat(), month_type, category) + kind_params
         )
         await db.commit()
 
 
 async def get_rule_days(month_type: str, category: str):
     async with aiosqlite.connect(DB_PATH) as db:
+        kind_sql, kind_params = await _quota_rules_kind_clause(db)
         cursor = await db.execute(
-            "SELECT days FROM quota_rules WHERE month_type=? AND category=?",
-            (month_type, category)
+            "SELECT days FROM quota_rules WHERE month_type=? AND category=?" + kind_sql,
+            (month_type, category) + kind_params
         )
         row = await cursor.fetchone()
         return row[0] if row else 0
@@ -1307,9 +1334,10 @@ async def apply_hourly_monthly_reset(period: str, userid: str, days: float, mont
             await db.commit()
             return {"idempotent": True, "old_x100": reset["old_balance"], "new_x100": reset["new_balance"]}
 
+        kind_sql, kind_params = await _leave_balance_kind_clause(db)
         cursor = await db.execute(
-            "SELECT balance, name FROM leave_balances WHERE userid=? AND period=?",
-            (userid, period),
+            "SELECT balance, name FROM leave_balances WHERE userid=? AND period=?" + kind_sql,
+            (userid, period) + kind_params,
         )
         balance_row = await cursor.fetchone()
         old_x100 = float(balance_row["balance"] or 0) if balance_row else 0.0
@@ -1318,11 +1346,12 @@ async def apply_hourly_monthly_reset(period: str, userid: str, days: float, mont
         reason = f"小时工月初重置({month_type})为{days:g}天"
         ref_id = f"hourly_monthly_reset:{period}:{userid}"
 
+        kind_column, kind_value, conflict_target = await _leave_balance_insert_parts(db)
         await db.execute(
             "INSERT INTO leave_balances "
-            "(userid, name, balance, period, month_type, updated_at, created_at) "
-            "VALUES (?,?,?,?,?,?,?) "
-            "ON CONFLICT(userid, period) DO UPDATE SET "
+            f"(userid, name, balance, period, month_type, updated_at, created_at{kind_column}) "
+            f"VALUES (?,?,?,?,?,?,?{kind_value}) "
+            f"ON CONFLICT({conflict_target}) DO UPDATE SET "
             "balance=excluded.balance, name=excluded.name, month_type=excluded.month_type, updated_at=excluded.updated_at",
             (userid, name, target_x100, period, month_type, now, now),
         )
@@ -1399,9 +1428,10 @@ async def needs_hourly_initialization(userid: str, period: str = None) -> bool:
 async def _carryover_in_transaction(db, userid: str, period: str):
     # Recheck under the caller's write lock so a stale missing-row read cannot
     # overwrite a balance created by another request.
+    kind_sql, kind_params = await _leave_balance_kind_clause(db)
     cursor = await db.execute(
-        "SELECT balance, name FROM leave_balances WHERE userid=? AND period=?",
-        (userid, period),
+        "SELECT balance, name FROM leave_balances WHERE userid=? AND period=?" + kind_sql,
+        (userid, period) + kind_params,
     )
     row = await cursor.fetchone()
     if row:
@@ -1410,17 +1440,18 @@ async def _carryover_in_transaction(db, userid: str, period: str):
     for back in range(1, 13):
         prev_period = _add_month(period, -back)
         cursor = await db.execute(
-            "SELECT balance, name FROM leave_balances WHERE userid=? AND period=?",
-            (userid, prev_period),
+            "SELECT balance, name FROM leave_balances WHERE userid=? AND period=?" + kind_sql,
+            (userid, prev_period) + kind_params,
         )
         row = await cursor.fetchone()
         if row and row[1]:
             carry, name, carry_from = row[0], row[1], prev_period
             break
     now = datetime.now().isoformat()
+    kind_column, kind_value, _ = await _leave_balance_insert_parts(db)
     await db.execute(
-        "INSERT INTO leave_balances (userid, name, balance, period, updated_at, created_at) "
-        "VALUES (?,?,?,?,?,?)",
+        f"INSERT INTO leave_balances (userid, name, balance, period, updated_at, created_at{kind_column}) "
+        f"VALUES (?,?,?,?,?,?{kind_value})",
         (userid, name, carry, period, now, now),
     )
     await _insert_transaction(
@@ -1450,9 +1481,10 @@ async def get_leave_balance(userid: str, period: str = None):
     """查单人某月余额,不存在则返回0"""
     period = period or _current_period()
     async with aiosqlite.connect(DB_PATH) as db:
+        kind_sql, kind_params = await _leave_balance_kind_clause(db)
         cursor = await db.execute(
-            "SELECT balance, name FROM leave_balances WHERE userid=? AND period=?",
-            (userid, period)
+            "SELECT balance, name FROM leave_balances WHERE userid=? AND period=?" + kind_sql,
+            (userid, period) + kind_params
         )
         row = await cursor.fetchone()
         if row:
@@ -1594,9 +1626,10 @@ async def create_future_reservation(userid: str, name: str, days: float, leave_s
         employee = await cursor.fetchone()
         if employee is None:
             return {"ok": False, "message": "员工不存在"}
+        kind_sql, kind_params = await _quota_rules_kind_clause(db)
         cursor = await db.execute(
-            "SELECT days FROM quota_rules WHERE month_type=? AND category=?",
-            (month_type, employee["category"] or "other"),
+            "SELECT days FROM quota_rules WHERE month_type=? AND category=?" + kind_sql,
+            (month_type, employee["category"] or "other") + kind_params,
         )
         rule = await cursor.fetchone()
         limit = round(float(rule["days"] or 0) * 100, 2) if rule else 0
@@ -1686,9 +1719,10 @@ async def cancel_future_reservation(ref_id: str, reason: str = "", *, expected_s
             if await cursor.fetchone():
                 return {"ok": False, "message": "预占已有退款流水但状态未取消，需核对后处理"}
             period = current_period if special_cross_period else existing["target_period"]
+            kind_sql, kind_params = await _leave_balance_kind_clause(db)
             cursor = await db.execute(
-                "SELECT balance, name FROM leave_balances WHERE userid=? AND period=?",
-                (existing["userid"], period),
+                "SELECT balance, name FROM leave_balances WHERE userid=? AND period=?" + kind_sql,
+                (existing["userid"], period) + kind_params,
             )
             balance_row = await cursor.fetchone()
             if not balance_row:
@@ -1697,8 +1731,8 @@ async def cancel_future_reservation(ref_id: str, reason: str = "", *, expected_s
             amount = -original["days"]
             new_balance = round(current + amount, 2)
             await db.execute(
-                "UPDATE leave_balances SET balance=?, updated_at=? WHERE userid=? AND period=?",
-                (new_balance, datetime.now().isoformat(), existing["userid"], period),
+                "UPDATE leave_balances SET balance=?, updated_at=? WHERE userid=? AND period=?" + kind_sql,
+                (new_balance, datetime.now().isoformat(), existing["userid"], period) + kind_params,
             )
             await _insert_transaction(
                 db, existing["userid"], balance_row["name"] or existing["userid"],
@@ -1799,8 +1833,12 @@ async def apply_future_reservation(ref_id: str, target_period: str, *, retry_fai
         apply_ref = f"future_apply:{ref_id.strip()}"
         if await _find_transaction(db, r["userid"], apply_ref, "deduct"):
             return {"ok": False, "message": "待处理预占已有实扣流水，需核对原扣，未再次扣减"}
+        kind_sql, kind_params = await _leave_balance_kind_clause(db)
         if retry_failed:
-            cursor = await db.execute('SELECT 1 FROM leave_balances WHERE userid=? AND period=?', (r['userid'], target_period))
+            cursor = await db.execute(
+                'SELECT 1 FROM leave_balances WHERE userid=? AND period=?' + kind_sql,
+                (r['userid'], target_period) + kind_params,
+            )
             if not await cursor.fetchone():
                 return {'ok': False, 'message': '当月余额尚未建立，请先核实月初发放；补跑不会代替发放'}
         bal = await _carryover_in_transaction(db, r["userid"], target_period)
@@ -1810,8 +1848,8 @@ async def apply_future_reservation(ref_id: str, target_period: str, *, retry_fai
         new_balance = round(current - r["days"], 2)
         now = datetime.now().isoformat()
         await db.execute(
-            "UPDATE leave_balances SET balance=?, updated_at=? WHERE userid=? AND period=?",
-            (new_balance, now, r["userid"], target_period),
+            "UPDATE leave_balances SET balance=?, updated_at=? WHERE userid=? AND period=?" + kind_sql,
+            (new_balance, now, r["userid"], target_period) + kind_params,
         )
         transaction_id = await _insert_transaction(
             db, r["userid"], bal["name"] or r["userid"], "deduct", -r["days"],
@@ -1926,9 +1964,10 @@ async def deduct_leave_balance(userid: str, days: float, reason: str, ref_id: st
             return {"ok": False, "message": f"余额不足: 当前{current}天 需要{days}天", "balance": current}
         new_balance = round(current - days, 2)
         name = bal["name"] or userid
+        kind_sql, kind_params = await _leave_balance_kind_clause(db)
         await db.execute(
-            "UPDATE leave_balances SET balance=?, name=?, updated_at=? WHERE userid=? AND period=?",
-            (new_balance, name, datetime.now().isoformat(), userid, period),
+            "UPDATE leave_balances SET balance=?, name=?, updated_at=? WHERE userid=? AND period=?" + kind_sql,
+            (new_balance, name, datetime.now().isoformat(), userid, period) + kind_params,
         )
         await _insert_transaction(db, userid, name, "deduct", -days, current, new_balance, reason, ref_id)
         await _sync_current_balance(db, userid, period, new_balance)
@@ -2057,17 +2096,19 @@ async def refund_leave_balance(userid: str, days: float, reason: str, ref_id: st
                 return {"ok": False, "message": "原扣减额度无法核实，请核对后处理", "balance": None}
             if days > -deducted:
                 return {"ok": False, "message": "返还额度不能超过原扣减额度", "balance": None}
+        kind_sql, kind_params = await _leave_balance_kind_clause(db)
         cursor = await db.execute(
-            "SELECT balance, name FROM leave_balances WHERE userid=? AND period=?",
-            (userid, period),
+            "SELECT balance, name FROM leave_balances WHERE userid=? AND period=?" + kind_sql,
+            (userid, period) + kind_params,
         )
         row = await cursor.fetchone()
         current, name = (row[0], row[1] or userid) if row else (0, userid)
         new_balance = round(current + days, 2)
         now = datetime.now().isoformat()
+        kind_column, kind_value, conflict_target = await _leave_balance_insert_parts(db)
         await db.execute(
-            "INSERT INTO leave_balances (userid, name, balance, period, updated_at, created_at) "
-            "VALUES (?,?,?,?,?,?) ON CONFLICT(userid, period) DO UPDATE SET "
+            f"INSERT INTO leave_balances (userid, name, balance, period, updated_at, created_at{kind_column}) "
+            f"VALUES (?,?,?,?,?,?{kind_value}) ON CONFLICT({conflict_target}) DO UPDATE SET "
             "balance=excluded.balance, updated_at=excluded.updated_at",
             (userid, name, new_balance, period, now, now),
         )
@@ -2089,10 +2130,11 @@ async def reset_leave_balance(userid: str, days: float, month_type: str = "norma
     current = bal["balance"]
     name = bal["name"] or userid
     async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("""
-            INSERT INTO leave_balances (userid, name, balance, period, month_type, updated_at, created_at)
-            VALUES (?,?,?,?,?,?,?)
-            ON CONFLICT(userid, period) DO UPDATE SET
+        kind_column, kind_value, conflict_target = await _leave_balance_insert_parts(db)
+        await db.execute(f"""
+            INSERT INTO leave_balances (userid, name, balance, period, month_type, updated_at, created_at{kind_column})
+            VALUES (?,?,?,?,?,?,?{kind_value})
+            ON CONFLICT({conflict_target}) DO UPDATE SET
                 balance=excluded.balance, month_type=excluded.month_type, updated_at=excluded.updated_at
         """, (userid, name, days, period, month_type, datetime.now().isoformat(), datetime.now().isoformat()))
         await db.commit()

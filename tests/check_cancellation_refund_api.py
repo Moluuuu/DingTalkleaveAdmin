@@ -37,7 +37,9 @@ with tempfile.TemporaryDirectory() as directory:
     with TestClient(main.app) as client:
         month = database._current_period()
         sql("INSERT INTO employees(userid,name,current_balance) VALUES('test-user','Test',1)")
-        sql("INSERT INTO leave_balances(userid,name,balance,period) VALUES('test-user','Test',100,?)", (month,))
+        has_kind = any(row[1] == "kind" for row in sql("PRAGMA table_info(leave_balances)"))
+        kind_column, kind_value = (",kind", ",'public'") if has_kind else ("", "")
+        sql(f"INSERT INTO leave_balances(userid,name,balance,period{kind_column}) VALUES('test-user','Test',100,?{kind_value})", (month,))
         ref = 'employee:' + str(uuid4())
         sql('''INSERT INTO balance_transactions(userid,name,action,days,balance_before,balance_after,ref_id,created_at)
             VALUES ('test-user','Test','deduct',-50,150,100,?,?)''', (ref, month+'-01T08:00:00'))

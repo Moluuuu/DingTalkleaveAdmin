@@ -35,10 +35,12 @@ async def _seed_employee(db, userid="u001", name="张三", category="six_day", d
         """,
         (userid, name, dept_name, category),
     )
+    from leaveadmin.database import _leave_balance_insert_parts
+    kind_column, kind_value, _ = await _leave_balance_insert_parts(db)
     await db.execute(
-        """
-        INSERT INTO leave_balances (userid, name, balance, period, month_type, updated_at, created_at)
-        VALUES (?, ?, 600, '2026-07', 'normal', '2026-07-01T02:00:00', '2026-07-01T02:00:00')
+        f"""
+        INSERT INTO leave_balances (userid, name, balance, period, month_type, updated_at, created_at{kind_column})
+        VALUES (?, ?, 600, '2026-07', 'normal', '2026-07-01T02:00:00', '2026-07-01T02:00:00'{kind_value})
         """,
         (userid, name),
     )
@@ -239,9 +241,10 @@ def test_special_period_cross_month_refund_uses_current_row_and_is_idempotent(mo
         async with database.aiosqlite.connect(db_path) as db:
             for userid, debit_period, current_period in cases:
                 await _seed_employee(db, userid=userid, name=userid)
+                kind_column, kind_value, _ = await database._leave_balance_insert_parts(db)
                 await db.execute(
-                    "INSERT INTO leave_balances (userid,name,balance,period,month_type,updated_at,created_at) "
-                    "VALUES (?,?,400,?,'normal','2025-12-01','2025-12-01')",
+                    f"INSERT INTO leave_balances (userid,name,balance,period,month_type,updated_at,created_at{kind_column}) "
+                    f"VALUES (?,?,400,?,'normal','2025-12-01','2025-12-01'{kind_value})",
                     (userid, userid, current_period),
                 )
                 await db.execute(
@@ -276,11 +279,12 @@ def test_special_period_cross_month_refund_uses_current_row_and_is_idempotent(mo
 async def _seed_applied_reservation(db, database, userid, target_period, current_period, leave_date):
     ref_id = "employee:" + userid
     await _seed_employee(db, userid=userid, name=userid)
+    kind_column, kind_value, conflict_target = await database._leave_balance_insert_parts(db)
     for period in {target_period, current_period}:
         await db.execute(
-            "INSERT INTO leave_balances (userid,name,balance,period,month_type,updated_at,created_at) "
-            "VALUES (?,?,400,?,'normal','2026-01-01','2026-01-01') "
-            "ON CONFLICT(userid,period) DO UPDATE SET balance=400",
+            f"INSERT INTO leave_balances (userid,name,balance,period,month_type,updated_at,created_at{kind_column}) "
+            f"VALUES (?,?,400,?,'normal','2026-01-01','2026-01-01'{kind_value}) "
+            f"ON CONFLICT({conflict_target}) DO UPDATE SET balance=400",
             (userid, userid, period),
         )
     cursor = await db.execute(

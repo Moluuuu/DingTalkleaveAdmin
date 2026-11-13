@@ -64,7 +64,12 @@ def seed_departure():
     with sqlite3.connect(database.DB_PATH) as db:
         for userid in ("test-user", "other-user"):
             for table in TABLES:
-                db.execute(f"INSERT INTO {table} (userid) VALUES (?)", (userid,))
+                if table == "leave_balances":
+                    has_kind = any(row[1] == "kind" for row in db.execute("PRAGMA table_info(leave_balances)"))
+                    kind_column, kind_value = (",kind", ",'public'") if has_kind else ("", "")
+                    db.execute(f"INSERT INTO {table} (userid,period{kind_column}) VALUES (?,?{kind_value})", (userid, "2026-11"))
+                else:
+                    db.execute(f"INSERT INTO {table} (userid) VALUES (?)", (userid,))
         db.execute(
             "INSERT INTO future_leave_reservations(userid,days,leave_start_date,target_period,ref_id) VALUES(?,?,?,?,?)",
             ("test-user", 1, "2026-12-01", "2026-12", "in-flight-request"),
@@ -93,7 +98,9 @@ def test_personnel_projection_updates_without_issuing_quota(runtime, monkeypatch
     if event_type == "user_modify_org":
         with sqlite3.connect(database.DB_PATH) as db:
             db.execute("INSERT INTO employees(userid,name,current_balance) VALUES(?,?,?)", ("test-user", "Old", 7))
-            db.execute("INSERT INTO leave_balances(userid,period,balance) VALUES(?,?,?)", ("test-user", "2026-11", 7))
+            has_kind = any(row[1] == "kind" for row in db.execute("PRAGMA table_info(leave_balances)"))
+            kind_column, kind_value = (",kind", ",'public'") if has_kind else ("", "")
+            db.execute(f"INSERT INTO leave_balances(userid,period,balance{kind_column}) VALUES(?,?,?{kind_value})", ("test-user", "2026-11", 7))
     response = post(runtime, {**EVENT, "event_type": event_type})
     assert response.status_code == 200
     assert response.json() == {"accepted": True, "duplicate": False}

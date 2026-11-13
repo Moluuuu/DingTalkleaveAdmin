@@ -3,8 +3,7 @@
 本文件只操作 pytest 临时库（tmp_path），不连任何生产/开发数据库。
 
 背景：迁移后 leave_balances 主键为 (userid, period, kind)，年假用 period='YYYY'。
-本批次只改「静默串账」的读取/删除点，DDL 由 schema 批次负责，因此测试用
-ALTER TABLE ... ADD COLUMN 在临时库上模拟"已有 kind 列"的形态。
+读写隔离测试在临时库模拟复合主键，迁移后全量验收另外执行真实 up.sql。
 """
 import asyncio
 import datetime as dt
@@ -17,14 +16,24 @@ if str(ROOT) not in sys.path:
 
 
 def _add_kind_column(db_path: Path):
-    """在临时库上追加 kind 列，模拟迁移完成后的表形态（不重建表、不删数据）。"""
+    """在临时库上模拟真实复合主键；原表保留，避免删除测试数据。"""
     import sqlite3
 
-    conn = sqlite3.connect(str(db_path))
-    try:
-        conn.execute("ALTER TABLE leave_balances ADD COLUMN kind TEXT")
-    finally:
-        conn.close()
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute("ALTER TABLE leave_balances RENAME TO leave_balances_legacy_fixture")
+        conn.execute(
+            "CREATE TABLE leave_balances ("
+            "userid TEXT NOT NULL, name TEXT, balance REAL DEFAULT 0, "
+            "period TEXT NOT NULL, month_type TEXT, updated_at TEXT, created_at TEXT, "
+            "kind TEXT NOT NULL CHECK (kind IN ('public','annual')), "
+            "PRIMARY KEY (userid, period, kind))"
+        )
+        conn.execute(
+            "INSERT INTO leave_balances "
+            "(userid,name,balance,period,month_type,updated_at,created_at,kind) "
+            "SELECT userid,name,balance,period,month_type,updated_at,created_at,'public' "
+            "FROM leave_balances_legacy_fixture"
+        )
 
 
 def test_carryover_does_not_use_annual_balance(monkeypatch, tmp_path):
@@ -57,8 +66,7 @@ def test_carryover_does_not_use_annual_balance(monkeypatch, tmp_path):
                 "SELECT kind, balance FROM leave_balances WHERE userid='u1' AND period='2026-07'"
             )
             rows = await cursor.fetchall()
-        # 本批次只改读取侧（INSERT 的 kind 属 B 类，等 schema 定稿）；
-        # 关键是余额必须为 0，不能把年假 9900 结转成公休。
+        # 结转只能建立公休 0 余额行，不能抄入年假余额。
         assert len(rows) == 1, rows
         kind, balance = rows[0]
         assert kind in (None, "public"), rows

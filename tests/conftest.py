@@ -84,6 +84,8 @@ def sample_db(tmp_path):
         ("u003", "王五", 0.0, period, "normal", now, now),
     ]
     conn.executemany(
+        "INSERT INTO leave_balances (userid, name, balance, period, month_type, updated_at, created_at, kind) VALUES (?,?,?,?,?,?,?,'public')"
+        if any(row[1] == "kind" for row in conn.execute("PRAGMA table_info(leave_balances)")) else
         "INSERT INTO leave_balances (userid, name, balance, period, month_type, updated_at, created_at) VALUES (?,?,?,?,?,?,?)",
         balances,
     )

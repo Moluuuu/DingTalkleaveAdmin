@@ -83,7 +83,9 @@ def test_startup_disables_retired_tasks_without_deleting_data(monkeypatch, tmp_p
             [(kind, kind, "* * * * *", '{"legacy":true}', 1, "success") for kind in RETIRED],
         )
         db.execute("INSERT INTO employees(userid, name) VALUES (?, ?)", ("user-test", "Test"))
-        db.execute("INSERT INTO leave_balances(userid, balance, period) VALUES (?, ?, ?)", ("user-test", 450, "2026-11"))
+        has_kind = any(row[1] == "kind" for row in db.execute("PRAGMA table_info(leave_balances)"))
+        kind_column, kind_value = (",kind", ",'public'") if has_kind else ("", "")
+        db.execute(f"INSERT INTO leave_balances(userid, balance, period{kind_column}) VALUES (?, ?, ?{kind_value})", ("user-test", 450, "2026-11"))
         tables_before = db.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").fetchall()
         count_before = db.execute("SELECT count(*) FROM scheduled_tasks").fetchone()[0]
     asyncio.run(database.init_db())

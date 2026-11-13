@@ -20,7 +20,9 @@ async def check():
         await database.init_db()
         period = database._current_period()
         with sqlite3.connect(database.DB_PATH) as db:
-            db.execute("INSERT INTO leave_balances(userid,name,balance,period) VALUES ('test-user','test',0,?)", (period,))
+            has_kind = any(row[1] == "kind" for row in db.execute("PRAGMA table_info(leave_balances)"))
+            kind_column, kind_value = (",kind", ",'public'") if has_kind else ("", "")
+            db.execute(f"INSERT INTO leave_balances(userid,name,balance,period{kind_column}) VALUES ('test-user','test',0,?{kind_value})", (period,))
 
         def seed(name, *, month=period, state='confirmed', units=50):
             payload = json.dumps(public_leave_payload(userid='test-user', approve_id=name,

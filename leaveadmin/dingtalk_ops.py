@@ -25,7 +25,7 @@ from leaveadmin.database import (
     update_employee_hired_date, _add_month, _current_period, needs_hourly_initialization,
     prepare_hourly_monthly_resets, apply_hourly_monthly_reset, mark_hourly_monthly_reset_failed,
     _special_month_index, _is_special_leave_window, _insert_transaction, _sync_current_balance,
-    _leave_balance_kind_clause,
+    _leave_balance_kind_clause, _leave_balance_insert_parts,
     DB_PATH,
 )
 
@@ -93,8 +93,8 @@ async def carryover_balance_if_missing(userid: str, name: str = "", period: str 
         existing = await cursor.fetchone()
         if existing is not None:
             await db.execute(
-                "UPDATE leave_balances SET month_type=? WHERE userid=? AND period=?",
-                (_target_month_type(period), userid, period),
+                "UPDATE leave_balances SET month_type=? WHERE userid=? AND period=?" + kind_sql,
+                (_target_month_type(period), userid, period) + kind_params,
             )
             await db.commit()
             return False
@@ -113,9 +113,10 @@ async def carryover_balance_if_missing(userid: str, name: str = "", period: str 
         carry_from = previous[1] if previous else "无历史"
         nm = name or userid
         now = datetime.now().isoformat()
+        kind_column, kind_value, _ = await _leave_balance_insert_parts(db)
         await db.execute(
-            "INSERT INTO leave_balances (userid, name, balance, period, month_type, updated_at, created_at) "
-            "VALUES (?,?,?,?,?,?,?)",
+            f"INSERT INTO leave_balances (userid, name, balance, period, month_type, updated_at, created_at{kind_column}) "
+            f"VALUES (?,?,?,?,?,?,?{kind_value})",
             (userid, nm, carry, period, _target_month_type(period), now, now),
         )
         await _insert_transaction(
@@ -244,9 +245,10 @@ async def init_employee_balance(userid: str, category: str, default_quota: float
     nm = name or userid
     now = datetime.now().isoformat()
     async with aiosqlite.connect(DB_PATH) as db:
+        kind_column, kind_value, conflict_target = await _leave_balance_insert_parts(db)
         await db.execute(
-            "INSERT INTO leave_balances (userid, name, balance, period, month_type, updated_at, created_at) VALUES (?,?,?,?,?,?,?)"
-            " ON CONFLICT(userid, period) DO UPDATE SET "
+            f"INSERT INTO leave_balances (userid, name, balance, period, month_type, updated_at, created_at{kind_column}) VALUES (?,?,?,?,?,?,?{kind_value})"
+            f" ON CONFLICT({conflict_target}) DO UPDATE SET "
             "balance=excluded.balance, name=excluded.name, month_type=excluded.month_type, updated_at=excluded.updated_at "
             "WHERE leave_balances.balance=0 AND NOT EXISTS ("
             "SELECT 1 FROM balance_transactions "
@@ -792,17 +794,20 @@ async def _apply_monthly_quota(emp: dict, quota: float, period: str, month_type:
                 await db.rollback()
                 await update_quota_log_status(log_id, "skipped")
                 return False
+            kind_sql, kind_params = await _leave_balance_kind_clause(db)
             cursor = await db.execute(
-                "SELECT balance FROM leave_balances WHERE userid=? AND period=?", (userid, period)
+                "SELECT balance FROM leave_balances WHERE userid=? AND period=?" + kind_sql,
+                (userid, period) + kind_params,
             )
             row = await cursor.fetchone()
             old_x100 = float(row[0] or 0) if row else 0.0
             new_x100 = round(quota * 100 if absolute else old_x100 + quota * 100, 2)
             delta_x100 = round(new_x100 - old_x100, 2)
             now = datetime.now().isoformat()
+            kind_column, kind_value, conflict_target = await _leave_balance_insert_parts(db)
             await db.execute(
-                "INSERT INTO leave_balances (userid, name, balance, period, month_type, updated_at, created_at) "
-                "VALUES (?,?,?,?,?,?,?) ON CONFLICT(userid, period) DO UPDATE SET "
+                f"INSERT INTO leave_balances (userid, name, balance, period, month_type, updated_at, created_at{kind_column}) "
+                f"VALUES (?,?,?,?,?,?,?{kind_value}) ON CONFLICT({conflict_target}) DO UPDATE SET "
                 "balance=excluded.balance, name=excluded.name, month_type=excluded.month_type, updated_at=excluded.updated_at",
                 (userid, name, new_x100, period, month_type, now, now),
             )
