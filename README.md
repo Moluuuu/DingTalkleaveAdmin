@@ -101,7 +101,19 @@ DINGTALK_ROBOT_CODE=
 # 可选：灾备恢复默认值。也可以在 GUI/CLI 中手动填写。
 DINGTALK_LEAVE_CODE=
 DINGTALK_OP_USERID=
+
+# 假勤取证/登记与销假返还的专用凭据（空值 = 拒绝全部请求，fail-closed）
+LEAVEADMIN_ATTENDANCE_AUTH=
+LEAVEADMIN_ATTENDANCE_CORP_ID=
+LEAVEADMIN_ATTENDANCE_PROCESS_CODE=
+LEAVEADMIN_ATTENDANCE_USERIDS=
+LEAVEADMIN_ATTENDANCE_INSTANCE_ID=
+LEAVEADMIN_CANCELLATION_AUTH=
+LEAVEADMIN_CANCELLATION_USERIDS=
 ```
+
+> 这 7 项为空时不会"放行"，而是**拒绝全部**请求。逐项语义、以及它与 EI 侧
+> `ATTENDANCE_SOURCE_USERIDS`（空 = 全员走网关）的反向差异，见 [`docs/env-security-vars.md`](docs/env-security-vars.md)。
 
 ### `config.json`
 
