@@ -1,12 +1,14 @@
 """Read-only gateway access; HMAC contract from identity-worker/gateway_client.py."""
 import hashlib
 import hmac
+import logging
 import os
 import secrets
 import time
 from urllib.parse import quote
-
 import httpx
+
+LOG = logging.getLogger('leaveadmin.gateway_client')
 
 
 def _config():
@@ -14,6 +16,12 @@ def _config():
     client_id = (os.getenv("GATEWAY_CLIENT_ID") or "").strip()
     secret = (os.getenv("GATEWAY_CLIENT_SECRET") or "").strip()
     if not base or not client_id or not secret:
+        LOG.error('gateway_not_configured missing=%s', ','.join(
+            name for name, value in (
+                ('GATEWAY_BASE_URL', base),
+                ('GATEWAY_CLIENT_ID', client_id),
+                ('GATEWAY_CLIENT_SECRET', secret),
+            ) if not value))
         raise ValueError("gateway_not_configured")
     return base.rstrip("/"), client_id, secret
 
@@ -34,13 +42,16 @@ async def _get(http, path, params=None):
     headers = _headers("GET", httpx.URL(url).path, client_id, secret)
     try:
         response = await http.get(url, params=params, headers=headers)
-    except httpx.RequestError:
+    except httpx.RequestError as error:
+        LOG.warning('gateway_transport_error path=%s type=%s', path, type(error).__name__)
         raise ValueError("gateway_transport_error") from None
     if response.status_code != 200:
+        LOG.warning('gateway_http_error path=%s status=%s', path, response.status_code)
         raise ValueError("gateway_http_%s" % response.status_code)
     try:
         return response.json()
     except ValueError:
+        LOG.warning('gateway_bad_envelope path=%s status=%s', path, response.status_code)
         raise ValueError("gateway_bad_envelope") from None
 
 

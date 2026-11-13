@@ -1,12 +1,15 @@
 """Apply personnel notifications and their receipts in one SQLite transaction."""
 import hashlib
 import json
+import logging
 from datetime import datetime
 
 import aiosqlite
 import httpx
 
 from leaveadmin import database, gateway_client
+
+LOG = logging.getLogger('leaveadmin.contact_event_store')
 
 
 class ContactEventConflict(ValueError):
@@ -121,8 +124,14 @@ async def apply_contact_event(event):
                 return {"accepted": True, "duplicate": True}
             if event["event_type"] == "user_leave_org":
                 # Future reservations and requests deliberately survive departure.
+                removed = {}
                 for table in ("leave_balances", "balance_transactions", "quota_logs", "balance_snapshots", "employees"):
-                    await db.execute(f"DELETE FROM {table} WHERE userid=?", (event["userid"],))
+                    cursor = await db.execute(f"DELETE FROM {table} WHERE userid=?", (event["userid"],))
+                    removed[table] = cursor.rowcount
+                LOG.warning(
+                    'contact_user_leave_org_deleted userid=%s event_id=%s removed=%s',
+                    event["userid"], event["event_id"],
+                    ','.join('%s:%s' % item for item in removed.items()))
             elif employee is None:
                 # Out-of-scope is normal: never delete or disable on scope exclusion.
                 # Preserve an existing manual disable reason for a later return to scope.
