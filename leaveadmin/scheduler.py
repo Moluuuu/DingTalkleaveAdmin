@@ -25,6 +25,7 @@ DB_PATH = Path(os.getenv("LEAVEADMIN_DB_PATH", str(PROJECT_ROOT / "admin.db"))).
 RUNNER_SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "run_dingpan_backup_cron.py"
 API_BASE = "http://localhost:18001"
 AUTH = admin_password()
+RETIRED_TASK_TYPES = frozenset({"push_dingtalk", "departed_scan"})
 
 
 def get_tasks():
@@ -32,7 +33,7 @@ def get_tasks():
     db.row_factory = sqlite3.Row
     rows = db.execute("SELECT * FROM scheduled_tasks WHERE enabled=1").fetchall()
     db.close()
-    return [dict(r) for r in rows]
+    return [dict(r) for r in rows if r["task_type"] not in RETIRED_TASK_TYPES]
 
 
 def call_api(path, method="POST", body=None):
@@ -84,6 +85,9 @@ def call_api(path, method="POST", body=None):
 
 def run_task(task_id, task_type, task_name, config):
     """任务执行函数"""
+    # 已缓存的旧回调也不得外发或改写任务执行状态。
+    if task_type in RETIRED_TASK_TYPES:
+        return
     print(f"[Scheduler] {datetime.now().strftime('%H:%M:%S')} 执行: {task_name}({task_type})")
     db = sqlite3.connect(str(DB_PATH))
     db.execute("UPDATE scheduled_tasks SET last_run=?, last_status='running' WHERE id=?",
@@ -109,8 +113,6 @@ def run_task(task_id, task_type, task_name, config):
         elif task_type == "dept_adjust":
             # 按部门/分类/人员批量调整,config直接透传给后端
             call_api("/api/dept-adjust", "POST", json.loads(config or "{}"))
-        elif task_type == "push_dingtalk":
-            call_api("/api/push-dingtalk", "POST")
         elif task_type == "annual_dept_reset":
             call_api("/api/annual-dept-reset", "POST", json.loads(config or "{}"))
         elif task_type == "dingpan_backup":
@@ -126,8 +128,6 @@ def run_task(task_id, task_type, task_name, config):
                 raise RuntimeError(f"钉盘备份失败 exit={result.returncode}")
         elif task_type == "sync_contacts":
             call_api("/api/sync", "POST")
-        elif task_type == "departed_scan":
-            call_api("/api/departed-candidates/scan", "POST", json.loads(config or "{}"))
         else:
             raise RuntimeError(f"未知任务类型: {task_type}")
 

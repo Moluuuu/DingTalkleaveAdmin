@@ -3,7 +3,7 @@
 ![](https://img.shields.io/badge/GPT%20Assisted-100%25-00a67d?logo=openai)
 ![](https://img.shields.io/badge/DeepSeek%20Assisted-100%25-00a67d)
 
-基于 FastAPI + SQLite 的企业假期余额管理后台，支持余额个性化管理、钉钉镜像同步、钉盘备份和 Windows 灾备恢复。
+基于 FastAPI + SQLite 的企业假期余额管理后台，支持余额个性化管理、网关通讯录同步、钉盘备份和 Windows 灾备恢复。
 
 ## 项目结构
 
@@ -12,7 +12,8 @@
 ├── leaveadmin/                 # 应用源码包
 │   ├── main.py                 # FastAPI 主服务
 │   ├── database.py             # SQLite 数据层
-│   ├── dingtalk_ops.py         # 钉钉通讯录、假期额度、通知集成
+│   ├── dingtalk_ops.py         # 网关通讯录同步、本地假期额度操作
+│   ├── contact_event_receiver.py # 底座离职事件预留接收端（未接线）
 │   ├── scheduler.py            # APScheduler 独立调度进程
 │   ├── dingpan_backup.py       # 钉盘备份/校验/保留策略
 │   ├── windows_restore_leave_balance.py  # 灾备恢复核心逻辑
@@ -31,20 +32,20 @@
 
 ## 功能
 
-- 员工/部门通讯录递归同步，只增不减，离职候选走人工审核
+- 通过内部网关同步员工/部门通讯录，只增不减，完整部门集合用于规则匹配；历史离职候选保留人工审核
 - 余额查询、扣减、退回、重置，全链路使用 ×100 单位：1 天 = 100，0.5 天 = 50
 - `ref_id` 幂等，防止同一审批单重复扣减或重复退回
 - 月初额度发放、下月公休预占、特殊部门年度额度
 - 自管定时任务，后台 UI 增删改，无需 SSH 改 crontab
-- 每日定时推送钉钉镜像，钉钉不是实时双写源
+- 钉钉余额推送及离职缺席扫描已废止；离职改由底座事件驱动（当前仅预留接口，未接线）
 - 钉盘 24 小时滚动备份
 - Windows 紧急恢复工具，默认 dry-run，真实覆盖需显式确认
 
 ## 数据权威说明
 
-`leave_balances` 是唯一权威余额表。余额写入先落本地 SQLite，钉钉只作为定时镜像目标。
+`leave_balances` 是唯一权威余额表。余额写入只落本地 SQLite，不再定时向钉钉推送镜像，也不提供 `/api/push-dingtalk`。
 
-这样避免实时双写带来的覆盖冲突，也绕开钉钉部分接口对小数天处理不一致的问题。
+启动时参数化更新旧 `scheduled_tasks` 的 `push_dingtalk` / `departed_scan` 记录为禁用，不删任务或历史数据。新建、编辑、启用与手动执行拒绝这两类任务；调度器过滤旧记录，并忽略已缓存的旧回调。旧扫描与自动确认开关的 API/UI 均已移除；历史候选仍可人工查看、确认或忽略。
 
 ## 环境要求
 
@@ -150,11 +151,23 @@ python scripts/windows_restore_gui.pyw
 | `/api/leave/all` | GET | 全员余额查询 |
 | `/api/future-reservations` | GET | 下月预占查询 |
 | `/api/apply-future-reservations` | POST | 月初应用预占扣减 |
-| `/api/push-dingtalk` | POST | 全量推送余额到钉钉 |
+| `/api/internal/contacts/user-left` | POST | 预留底座离职事件接收，独立鉴权；合法请求仍返回 501 |
 | `/api/employees` | GET | 员工列表 |
 | `/api/sync` | POST | 触发通讯录同步 |
 
-除 `/` 和 `/api/auth` 外，API 需要 `X-Auth` header，值为 `LEAVEADMIN_AUTH_PASSWORD`。
+除 `/`、`/api/auth` 及精确的 `/api/internal/contacts/user-left` 外，API 需要 `X-Auth` header，值为 `LEAVEADMIN_AUTH_PASSWORD`。事件接口使用下述独立鉴权，其他内部 API 及该路径的尾斜杠变体仍受 `X-Auth` 保护。
+
+### 通讯录网关与离职事件（尚未接线）
+
+通讯录同步使用内部网关 `GET /contacts/departments` 与 `GET /contacts/users`，通过 `GATEWAY_BASE_URL`、`GATEWAY_CLIENT_ID`、`GATEWAY_CLIENT_SECRET` 配置 HMAC 鉴权（均由部署环境提供；示例只留空值）。网关不得回退为直调钉钉。员工的 `dept_ids` / `dept_names` 集合存于 `employees.dept_ids_json` / `dept_names_json`；原单部门字段仅用于兼容展示。旧行空集合读回时回退原单部门，不改变 `leave_balances` 或假种。
+
+`POST /api/internal/contacts/user-left` 仅是未激活的接收边界，不是可删除员工的服务：
+
+- 环境变量 `LEAVEADMIN_CONTACT_EVENTS_TOKEN`、`LEAVEADMIN_CONTACT_EVENTS_CORP_ID` 默认留空；任一缺失返回 HTTP 503。
+- 使用专用 `Authorization: Bearer <service-token>`，恒时比较；不接受管理口令 `X-Auth` 代替。缺失或错误凭据返回 HTTP 401。
+- JSON 必须且只能包含 `event_type`（仅 `user_leave_org`）、`event_id`、`corp_id`、`userid`、`occurred_at`。三个 ID 为无空白字符串（1–256 字符）；`occurred_at` 为含时区的 RFC3339 时间字符串，例如 `2026-11-13T13:00:00+08:00`。无效字段返回 HTTP 422，错误不回显人员报文。
+- `corp_id` 必须绑定配置企业，否则 HTTP 403；已认证且合法的请求一律 HTTP 501，`{"detail":"not_connected"}`，不持久化事件、不删人、不屏蔽、不改余额，不返回假成功。
+- 后续须由底座明确接线、补持久幂等与投递确认，并定稿真实删除语义及历史审计/余额处理，才能开放业务效果。当前不得让底座将此 501 当作已消费成功。
 
 ## 测试
 

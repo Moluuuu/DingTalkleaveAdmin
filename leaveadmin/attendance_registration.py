@@ -22,17 +22,9 @@ FIELDS = {
 
 async def fetch_approval(instance_id):
     import httpx
-    from leaveadmin.dingtalk_ops import load_config, token_manager
-    config = load_config()
-    token = await token_manager.get_token(config['appKey'], config['appSecret'])
+    from leaveadmin import gateway_client
     async with httpx.AsyncClient(timeout=15, follow_redirects=False, trust_env=False) as client:
-        response = await client.get(
-            'https://api.dingtalk.com/v1.0/workflow/processInstances',
-            params={'processInstanceId': instance_id},
-            headers={'x-acs-dingtalk-access-token': token},
-        )
-        response.raise_for_status()
-        return response.json()
+        return await gateway_client.approval(client, instance_id)
 
 def public_leave_fields(response):
     if not isinstance(response, dict) or response.get('success') is not True:

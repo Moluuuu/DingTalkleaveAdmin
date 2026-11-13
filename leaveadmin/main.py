@@ -3,7 +3,6 @@
 端口 18001
 """
 import hmac
-import json
 import os
 import sys
 import asyncio
@@ -36,13 +35,13 @@ from leaveadmin.dingtalk_ops import (
     batch_monthly_assign, token_manager, load_config, CONSTANTS,
     query_balance_realtime, refresh_balances_by_userids,
     fetch_balances, adjust_balance_batch, rollback_adjustment,
-    dept_adjust_batch, annual_dept_reset, push_balances_to_dingtalk,
-    scan_departed_candidates,
+    dept_adjust_batch, annual_dept_reset,
     check_leave_balance_with_future, deduct_leave_balance_with_future,
     refund_leave_balance_with_future, apply_future_reservations
 )
 import uuid
 
+from leaveadmin.contact_event_receiver import CONTACT_EVENT_PATH, router as contact_event_router
 load_dotenv()
 PROJECT_ROOT = project_root()
 # 代码随发布目录切换，运行数据仍由 LEAVEADMIN_HOME 定位。
@@ -58,6 +57,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="公休余额管理后台", version="1.0.0", lifespan=lifespan)
+app.include_router(contact_event_router)
 
 app.add_middleware(
     CORSMiddleware,
@@ -80,8 +80,8 @@ class AuthRequest(BaseModel):
 @app.middleware("http")
 async def auth_middleware(request: Request, call_next):
     path = request.url.path
-    # 放行: 页面、登录接口
-    if path == "/" or path == "/api/auth":
+    # 仅精确事件路径使用独立 Bearer 鉴权，其余 API 保持 X-Auth 保护。
+    if path in ("/", "/api/auth", CONTACT_EVENT_PATH):
         return await call_next(request)
     # 保护所有其他 API
     if path.startswith("/api/"):
@@ -184,14 +184,11 @@ async def api_sync():
     """手动同步通讯录：只增/只更新，不做离职屏蔽。"""
     try:
         total = await sync_contacts()
-        return {"code": 200, "message": f"同步完成，共 {total} 人；离职缺席已改为单独候选扫描，不在同步时自动屏蔽"}
+        return {"code": 200, "message": f"同步完成，共 {total} 人；离职将由底座事件处理，当前事件通道尚未接线"}
     except Exception as e:
         return {"code": 500, "message": f"同步失败: {str(e)}"}
 
 
-class DepartedScanRequest(BaseModel):
-    auto_confirm: bool = False
-    operator: str = "manual"
 
 
 class CandidateActionRequest(BaseModel):
@@ -206,59 +203,6 @@ async def api_departed_candidates(status: str = "pending", limit: int = 200):
     return {"code": 200, "data": rows, "total": len(rows)}
 
 
-@app.post("/api/departed-candidates/scan")
-async def api_departed_candidates_scan(req: Request):
-    """扫描离职/缺席候选。默认只生成候选，不屏蔽。"""
-    body = {}
-    try:
-        body = await req.json()
-    except Exception:
-        body = {}
-    result = await scan_departed_candidates(body, operator=body.get("operator", "manual"))
-    return {"code": 200 if result.get("ok", True) else 500, "data": result, "message": result.get("message", "扫描完成")}
-
-
-@app.post("/api/departed-candidates/auto-confirm-toggle")
-async def api_departed_auto_confirm_toggle(req: Request):
-    """自动屏蔽离职候选人开关。
-
-    开启时: 更新「离职候选扫描」定时任务 config.auto_confirm=true,
-    并立即执行一次全量屏蔽(确认所有 pending 候选)。
-    关闭时: 仅更新 config, 不动现有候选。
-    """
-    body = {}
-    try:
-        body = await req.json()
-    except Exception:
-        body = {}
-    enabled = bool(body.get("enabled"))
-
-    tasks = await get_scheduled_tasks()
-    target = None
-    for t in tasks:
-        if t.get("task_type") == "departed_scan":
-            target = t
-            break
-    if not target:
-        return {"code": 404, "data": None, "message": "未找到离职候选扫描定时任务"}
-
-    cfg = {}
-    try:
-        cfg = json.loads(target.get("config") or "{}")
-    except Exception:
-        cfg = {}
-    cfg["auto_confirm"] = enabled
-    await update_scheduled_task(target["id"], config=json.dumps(cfg, ensure_ascii=False))
-
-    confirmed = 0
-    if enabled:
-        result = await scan_departed_candidates({"auto_confirm": True}, operator="manual")
-        confirmed = result.get("auto_confirmed", 0)
-
-    msg = "已开启自动屏蔽离职候选人" if enabled else "已关闭自动屏蔽离职候选人"
-    if enabled and confirmed:
-        msg += f"，并立即屏蔽 {confirmed} 名候选"
-    return {"code": 200, "data": {"enabled": enabled, "auto_confirmed": confirmed}, "message": msg}
 
 
 @app.post("/api/departed-candidates/{candidate_id}/confirm")
@@ -333,11 +277,6 @@ async def api_annual_dept_reset(req: Request):
     return {"code": 200, "data": result}
 
 
-@app.post("/api/push-dingtalk")
-async def api_push_dingtalk():
-    """全量推送 leave_balances 到钉钉侧(凌晨3点cron调用,唯一推钉钉入口)"""
-    result = await push_balances_to_dingtalk()
-    return {"code": 200, "data": result}
 
 
 @app.post("/api/dept-adjust")
@@ -780,6 +719,10 @@ async def api_release_terminal(req: TerminalLeaveRequest, request: Request):
 
 # ========== 定时任务管理 ==========
 
+def reject_retired_task_type(task_type):
+    if task_type in {"push_dingtalk", "departed_scan"}:
+        raise HTTPException(status_code=422, detail="任务类型已停用")
+
 @app.get("/api/tasks")
 async def api_get_tasks():
     tasks = await get_scheduled_tasks()
@@ -795,12 +738,17 @@ class TaskRequest(BaseModel):
 
 @app.post("/api/tasks")
 async def api_add_task(req: TaskRequest):
+    reject_retired_task_type(req.task_type)
     task_id = await add_scheduled_task(req.name, req.task_type, req.cron_expr, req.config)
     return {"code": 200, "message": "已添加,约30秒后自动生效"}
 
 
 @app.put("/api/tasks/{task_id}")
 async def api_update_task(task_id: int, req: TaskRequest):
+    reject_retired_task_type(req.task_type)
+    for task in await get_scheduled_tasks():
+        if task["id"] == task_id:
+            reject_retired_task_type(task["task_type"])
     await update_scheduled_task(task_id, name=req.name, cron_expr=req.cron_expr, config=req.config)
     return {"code": 200, "message": "已更新,约30秒后自动生效"}
 
@@ -811,6 +759,10 @@ class TaskToggleRequest(BaseModel):
 
 @app.post("/api/tasks/{task_id}/toggle")
 async def api_toggle_task(task_id: int, req: TaskToggleRequest):
+    if req.enabled:
+        for task in await get_scheduled_tasks():
+            if task["id"] == task_id:
+                reject_retired_task_type(task["task_type"])
     await update_scheduled_task(task_id, enabled=req.enabled)
     return {"code": 200, "message": "已" + ("启用" if req.enabled else "禁用")}
 
@@ -833,6 +785,7 @@ async def api_run_task(req: TaskRunRequest):
     if not task:
         return {"code": 404, "message": "任务不存在"}
     ttype = task["task_type"]
+    reject_retired_task_type(ttype)
     cmd = ["curl", "-s", "-X", "POST", "-H", f"X-Auth:{AUTH_PASSWORD}"]
     if ttype == "refresh_all":
         path = "/api/refresh-balances"
@@ -844,11 +797,6 @@ async def api_run_task(req: TaskRunRequest):
         path = "/api/apply-future-reservations"
     elif ttype == "sync_contacts":
         path = "/api/sync"
-    elif ttype == "departed_scan":
-        path = "/api/departed-candidates/scan"
-        cmd += ["-H", "Content-Type:application/json", "-d", task.get("config") or "{}"]
-    elif ttype == "push_dingtalk":
-        path = "/api/push-dingtalk"
     elif ttype == "annual_dept_reset":
         path = "/api/annual-dept-reset"
     elif ttype == "dingpan_backup":

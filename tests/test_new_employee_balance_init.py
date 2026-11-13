@@ -108,62 +108,26 @@ def test_init_employee_without_hired_date_gets_zero(monkeypatch, tmp_path):
 # ── fetch_user_detail 单元测试 ──
 
 def test_fetch_user_detail_prioritizes_hired_date(monkeypatch):
-    """hired_date 存在时优先返回 hired_date。"""
-    from leaveadmin import dingtalk_ops
-    import httpx
-
-    class FakeResponse:
-        def json(self):
-            return {
-                "errcode": 0,
-                "result": {
-                    "hired_date": "2026-06-03",
-                    "create_time": "2025-09-22T01:16:03.000Z",
-                },
-            }
-
-    class FakeClient:
-        def __init__(self, timeout=None):
-            pass
-        async def __aenter__(self):
-            return self
-        async def __aexit__(self, *args):
-            return False
-        async def post(self, *args, **kwargs):
-            return FakeResponse()
-
-    monkeypatch.setattr(dingtalk_ops.httpx, "AsyncClient", FakeClient)
-    result = asyncio.run(dingtalk_ops.fetch_user_detail("token", "u001"))
-    assert result == "2026-06-03"
-
-
-def test_fetch_user_detail_falls_back_to_create_time(monkeypatch):
-    """hired_date 缺失时回退到 create_time。"""
+    """网关已提供入职日期时使用该日期，而非创建日期。"""
     from leaveadmin import dingtalk_ops
 
-    class FakeResponse:
-        def json(self):
-            return {
-                "errcode": 0,
-                "result": {
-                    "hired_date": "",
-                    "create_time": "2025-09-22T01:16:03.000Z",
-                },
-            }
+    async def fake_user(client, userid):
+        assert userid == "u001"
+        return {"userid": userid, "status": "active", "deleted_at": None,
+                "hired_date": "2026-06-03", "create_time": "2025-09-22T01:16:03.000Z"}
+    monkeypatch.setattr(dingtalk_ops.gateway_client, "user", fake_user)
+    assert asyncio.run(dingtalk_ops.fetch_user_detail(None, "u001")) == "2026-06-03"
 
-    class FakeClient:
-        def __init__(self, timeout=None):
-            pass
-        async def __aenter__(self):
-            return self
-        async def __aexit__(self, *args):
-            return False
-        async def post(self, *args, **kwargs):
-            return FakeResponse()
 
-    monkeypatch.setattr(dingtalk_ops.httpx, "AsyncClient", FakeClient)
-    result = asyncio.run(dingtalk_ops.fetch_user_detail("token", "u002"))
-    assert result == "2025-09-22"
+def test_fetch_user_detail_does_not_use_create_time(monkeypatch):
+    """入职日期缺失不能拿账号创建日期替代。"""
+    from leaveadmin import dingtalk_ops
+
+    async def fake_user(client, userid):
+        return {"userid": userid, "status": "active", "deleted_at": None,
+                "hired_date": "", "create_time": "2025-09-22T01:16:03.000Z"}
+    monkeypatch.setattr(dingtalk_ops.gateway_client, "user", fake_user)
+    assert asyncio.run(dingtalk_ops.fetch_user_detail(None, "u002")) is None
 
 
 # ── upsert_employee 返回 is_new ──

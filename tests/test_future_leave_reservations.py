@@ -224,3 +224,165 @@ def test_apply_future_reservations_deducts_next_month_once(monkeypatch, tmp_path
         assert any(r['task_type']=='apply_future_reservations' and r['status']=='success' for r in runs)
 
     asyncio.run(scenario())
+
+
+
+def test_special_period_cross_month_refund_uses_current_row_and_is_idempotent(monkeypatch, tmp_path):
+    from leaveadmin import database
+
+    db_path = tmp_path / "special_refund.db"
+    monkeypatch.setattr(database, "DB_PATH", db_path)
+
+    async def scenario():
+        await database.init_db()
+        cases = (("u-nov", "2025-11", "2025-12"), ("u-jan", "2026-01", "2026-02"))
+        async with database.aiosqlite.connect(db_path) as db:
+            for userid, debit_period, current_period in cases:
+                await _seed_employee(db, userid=userid, name=userid)
+                await db.execute(
+                    "INSERT INTO leave_balances (userid,name,balance,period,month_type,updated_at,created_at) "
+                    "VALUES (?,?,400,?,'normal','2025-12-01','2025-12-01')",
+                    (userid, userid, current_period),
+                )
+                await db.execute(
+                    "INSERT INTO balance_transactions (userid,name,action,days,balance_before,balance_after,reason,ref_id,created_at) "
+                    "VALUES (?,?, 'deduct',-200,600,400,'原公休扣减',?,'" + debit_period + "-15T10:00:00')",
+                    (userid, userid, "employee:" + userid),
+                )
+            await db.commit()
+
+        for userid, debit_period, current_period in cases:
+            monkeypatch.setattr(database, "_current_period", lambda period=current_period: period)
+            ref_id = "employee:" + userid
+            first = await database.refund_leave_balance(
+                userid, 200, "特殊期跨月撤销", ref_id, period=debit_period, expected_period=debit_period)
+            second = await database.refund_leave_balance(
+                userid, 200, "特殊期跨月撤销", ref_id, period=debit_period, expected_period=debit_period)
+            assert first["ok"] and first.get("idempotent") is not True
+            assert second["ok"] and second["idempotent"] is True
+            async with database.aiosqlite.connect(db_path) as db:
+                balance = await (await db.execute(
+                    "SELECT balance FROM leave_balances WHERE userid=? AND period=?", (userid, current_period)
+                )).fetchone()
+                refund = await (await db.execute(
+                    "SELECT COUNT(*),MIN(balance_before),MAX(balance_after) FROM balance_transactions "
+                    "WHERE userid=? AND ref_id=? AND action='refund'", (userid, ref_id)
+                )).fetchone()
+                assert balance[0] == 600 and refund == (1, 400.0, 600.0)
+
+    asyncio.run(scenario())
+
+
+async def _seed_applied_reservation(db, database, userid, target_period, current_period, leave_date):
+    ref_id = "employee:" + userid
+    await _seed_employee(db, userid=userid, name=userid)
+    for period in {target_period, current_period}:
+        await db.execute(
+            "INSERT INTO leave_balances (userid,name,balance,period,month_type,updated_at,created_at) "
+            "VALUES (?,?,400,?,'normal','2026-01-01','2026-01-01') "
+            "ON CONFLICT(userid,period) DO UPDATE SET balance=400",
+            (userid, userid, period),
+        )
+    cursor = await db.execute(
+        "INSERT INTO balance_transactions "
+        "(userid,name,action,days,balance_before,balance_after,reason,ref_id,created_at) "
+        "VALUES (?,?, 'deduct',-200,600,400,'已应用的公休预占',?,?)",
+        (userid, userid, "future_apply:" + ref_id, target_period + "-01T00:00:00"),
+    )
+    await db.execute(
+        "INSERT INTO future_leave_reservations "
+        "(userid,name,days,leave_start_date,target_period,ref_id,status,created_at,applied_at,applied_transaction_id) "
+        "VALUES (?,?,200,?,?,?,'applied',?,?,?)",
+        (userid, userid, leave_date, target_period, ref_id, target_period + "-01", target_period + "-01", cursor.lastrowid),
+    )
+    await db.commit()
+    return ref_id
+
+
+def test_applied_special_reservation_refund_uses_current_month_and_is_idempotent(monkeypatch, tmp_path):
+    from leaveadmin import database
+
+    db_path = tmp_path / "applied_special_cancel.db"
+    monkeypatch.setattr(database, "DB_PATH", db_path)
+    cases = (
+        ("u-dec", "2025-11", "2025-12", "2025-11-10"),
+        ("u-feb", "2026-01", "2026-02", "2026-01-10"),
+    )
+
+    async def scenario():
+        await database.init_db()
+        async with database.aiosqlite.connect(db_path) as db:
+            refs = {case[0]: await _seed_applied_reservation(db, database, *case) for case in cases}
+
+        for userid, target_period, current_period, _ in cases:
+            monkeypatch.setattr(database, "_current_period", lambda period=current_period: period)
+            args = (refs[userid], "特殊期撤销 applied 公休")
+            kwargs = {"userid": userid, "cancellation_period": target_period, "cancellation_days": 200}
+            first = await database.cancel_future_reservation(*args, **kwargs)
+            second = await database.cancel_future_reservation(*args, **kwargs)
+            assert first["ok"] and first.get("idempotent") is not True
+            assert second["ok"] and second["idempotent"] is True
+            async with database.aiosqlite.connect(db_path) as db:
+                current = await (await db.execute(
+                    "SELECT balance FROM leave_balances WHERE userid=? AND period=?", (userid, current_period)
+                )).fetchone()
+                target = await (await db.execute(
+                    "SELECT balance FROM leave_balances WHERE userid=? AND period=?", (userid, target_period)
+                )).fetchone()
+                refunds = await (await db.execute(
+                    "SELECT COUNT(*) FROM balance_transactions WHERE userid=? AND action='refund' AND ref_id=?",
+                    (userid, "future_apply:" + refs[userid]),
+                )).fetchone()
+                assert current[0] == 600 and target[0] == 400 and refunds[0] == 1
+
+    asyncio.run(scenario())
+
+
+def test_applied_reservation_rejects_after_special_period_and_outside_special_window(monkeypatch, tmp_path):
+    from leaveadmin import database
+
+    db_path = tmp_path / "applied_closed_cancel.db"
+    monkeypatch.setattr(database, "DB_PATH", db_path)
+    cases = (
+        ("u-mar", "2026-02", "2026-03", "2026-02-10"),
+        ("u-jul", "2026-06", "2026-07", "2026-06-10"),
+    )
+
+    async def scenario():
+        await database.init_db()
+        async with database.aiosqlite.connect(db_path) as db:
+            refs = {case[0]: await _seed_applied_reservation(db, database, *case) for case in cases}
+
+        for userid, target_period, current_period, _ in cases:
+            monkeypatch.setattr(database, "_current_period", lambda period=current_period: period)
+            with pytest.raises(ValueError, match="销假月份或原预占金额不符"):
+                await database.cancel_future_reservation(
+                    refs[userid], userid=userid, cancellation_period=target_period, cancellation_days=200
+                )
+            async with database.aiosqlite.connect(db_path) as db:
+                status = await (await db.execute(
+                    "SELECT status FROM future_leave_reservations WHERE ref_id=?", (refs[userid],)
+                )).fetchone()
+                refunds = await (await db.execute(
+                    "SELECT COUNT(*) FROM balance_transactions WHERE userid=? AND action='refund'",
+                    (userid,),
+                )).fetchone()
+                assert status[0] == "applied" and refunds[0] == 0
+
+    asyncio.run(scenario())
+
+
+def test_special_period_refund_rejects_after_window_closes(monkeypatch, tmp_path):
+    from leaveadmin import database
+
+    db_path = tmp_path / "closed_special_refund.db"
+    monkeypatch.setattr(database, "DB_PATH", db_path)
+    monkeypatch.setattr(database, "_current_period", lambda: "2026-03")
+
+    async def scenario():
+        await database.init_db()
+        with pytest.raises(ValueError, match="仅允许当月整单公休返还"):
+            await database.refund_leave_balance(
+                "u001", 200, "跨期撤销", "employee:closed", period="2026-02", expected_period="2026-02")
+
+    asyncio.run(scenario())

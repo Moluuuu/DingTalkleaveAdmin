@@ -199,10 +199,6 @@ input, select { font-family:inherit; }
 #loginOverlay .modal { text-align:center; }
 #loginOverlay input { text-align:center; }
 
-/* 离职候选 自动屏蔽 switch */
-.switch .slider::before { content:''; position:absolute; width:16px; height:16px; left:2px; top:2px; background:#fff; border-radius:50%; transition:.2s; }
-.switch input:checked + .slider { background:var(--c-primary,#4f46e5); }
-.switch input:checked + .slider::before { transform:translateX(14px); }
 </style>
 </head>
 <body>
@@ -297,16 +293,8 @@ input, select { font-family:inherit; }
 
   <div class="panel" id="panel-departed" style="display:none">
     <div class="toolbar">
-      <button class="btn-primary" onclick="scanDepartedCandidates()" style="padding:8px 14px;font-size:12px">扫描离职候选</button>
       <button class="btn-default" onclick="loadDepartedCandidates()" style="padding:8px 14px;font-size:12px">刷新</button>
-      <span id="departedAutoToggleWrap" style="display:inline-flex;align-items:center;gap:6px;margin-left:8px;font-size:12px">
-        <span style="color:var(--c-muted)">自动屏蔽</span>
-        <label class="switch" style="position:relative;display:inline-block;width:34px;height:20px;margin:0;cursor:pointer">
-          <input type="checkbox" id="departedAutoToggle" onchange="toggleDepartedAuto()" style="opacity:0;width:0;height:0">
-          <span class="slider" style="position:absolute;inset:0;background:var(--c-border,#cbd5e1);border-radius:20px;transition:.2s"></span>
-        </label>
-      </span>
-      <span style="color:var(--c-muted);font-size:12px">同步通讯录现在只增不减；这里仅生成候选，确认后才真正屏蔽人员</span>
+      <span style="color:var(--c-muted);font-size:12px">这里只复核历史候选，确认后屏蔽人员且保留记录；自动缺席扫描已停用，底座离职事件尚未接线</span>
     </div>
     <table>
       <thead><tr><th>姓名</th><th>部门</th><th>职位</th><th>状态</th><th>首次发现</th><th>最近发现</th><th>操作</th></tr></thead>
@@ -427,7 +415,6 @@ input, select { font-family:inherit; }
         <option value="annual_dept_reset">特殊部门年度重置</option>
         <option value="dept_adjust">按部门/人员额度调整</option>
         <option value="sync_contacts">同步通讯录</option>
-        <option value="departed_scan">离职候选扫描</option>
       </select>
     </div>
     <div class="modal-row"><label>执行频率</label><input type="text" id="taskCron" placeholder="如: 20 1 * * *" oninput="updateCronPreview()" style="font-family:monospace">
@@ -1338,7 +1325,7 @@ function viewSnapshot(batchId) {
 }
 
 var editTaskId = null;
-var taskTypeLabel = {'refresh_all':'全员余额刷新','cleanup_snapshots':'过期快照清理','monthly_assign':'月初额度发放','apply_future_reservations':'下月预占扣减','annual_dept_reset':'特殊部门年度重置','dept_adjust':'按部门/人员调整','sync_contacts':'同步通讯录','departed_scan':'离职候选扫描','push_dingtalk':'推送钉钉同步'};
+var taskTypeLabel = {'refresh_all':'全员余额刷新','cleanup_snapshots':'过期快照清理','monthly_assign':'月初额度发放','apply_future_reservations':'下月预占扣减','annual_dept_reset':'特殊部门年度重置','dept_adjust':'按部门/人员调整','sync_contacts':'同步通讯录'};
 
 function pad2(n){ return n<10?'0'+n:''+n; }
 
@@ -1418,10 +1405,6 @@ function onTaskTypeChange() {
   } else if (t === 'monthly_assign') {
     cfgInput.style.display = 'none';
     cfgInput.value = '{"month_type":"auto"}';
-    form.style.display = 'none';
-  } else if (t === 'departed_scan') {
-    cfgInput.style.display = 'none';
-    cfgInput.value = '{"auto_confirm":false}';
     form.style.display = 'none';
   } else {
     cfgInput.style.display = 'none';
@@ -1686,61 +1669,9 @@ function loadDepartedCandidates() {
       return header + body;
     }).join('');
     document.getElementById('departedTbody').innerHTML = html || '<tr><td colspan="7" style="text-align:center;color:var(--c-muted);padding:20px">暂无待确认离职候选</td></tr>';
-    loadDepartedAutoState();
   });
 }
 
-function loadDepartedAutoState() {
-  api('/api/tasks').then(function(res){
-    if (!res || res.code !== 200) return;
-    var tasks = res.data || [];
-    var on = false;
-    for (var i = 0; i < tasks.length; i++) {
-      if (tasks[i].task_type === 'departed_scan') {
-        try {
-          var cfg = JSON.parse(tasks[i].config || '{}');
-          on = !!cfg.auto_confirm;
-        } catch (e) { on = false; }
-        break;
-      }
-    }
-    var cb = document.getElementById('departedAutoToggle');
-    if (cb) cb.checked = on;
-  });
-}
-
-function toggleDepartedAuto() {
-  var cb = document.getElementById('departedAutoToggle');
-  var on = !!cb.checked;
-  var msg = on
-    ? '确认开启自动屏蔽离职候选人？\n\n开启后：\n1. 立即将当前所有待确认候选全部屏蔽；\n2. 每天定时扫描发现的离职候选将自动屏蔽，无需人工确认。\n\n如果最近有正常请假/调岗但未出现在通讯录的员工，可能被误屏蔽，请谨慎开启。'
-    : '确认关闭自动屏蔽离职候选人？\n\n关闭后，定时扫描只生成候选名单，需要你在列表里逐条人工确认才会屏蔽。';
-  confirmDialog(msg, function(){
-    toast('正在切换自动屏蔽...', 'success', 5000);
-    api('/api/departed-candidates/auto-confirm-toggle', 'POST', {enabled: on}).then(function(res){
-      if (res && res.code === 200) {
-        toast(res.message || (on ? '已开启' : '已关闭'), 'success', 6000);
-      } else {
-        toast((res && res.message) || '切换失败', 'error', 5000);
-        // 失败时回滚开关状态
-        cb.checked = !on;
-      }
-      loadDepartedCandidates();
-      loadEmployees();
-    });
-  }, on ? '开启自动屏蔽' : '关闭自动屏蔽');
-}
-
-function scanDepartedCandidates() {
-  confirmDialog('确认现在扫描离职候选？\n\n本操作只生成候选名单，不会屏蔽任何员工。需要你在列表里逐条确认后才会生效。', function(){
-    toast('正在扫描离职候选...', 'success', 5000);
-    api('/api/departed-candidates/scan', 'POST', {auto_confirm:false, operator:'manual'}).then(function(res){
-      var data = res.data || {};
-      toast('扫描完成：新增 '+(data.created||0)+' 人，更新 '+(data.updated||0)+' 人', res.code===200?'success':'error', 6000);
-      loadDepartedCandidates();
-    });
-  }, '扫描离职候选');
-}
 
 function confirmDepartedCandidate(id) {
   confirmDialog('确认屏蔽这名离职候选？\n\n确认后该员工会从人员管理列表隐藏，但不会删除历史记录。', function(){
@@ -1764,7 +1695,7 @@ function ignoreDepartedCandidate(id) {
 function loadTasks() {
   api('/api/tasks').then(function(res){
     if (res.code !== 200) return;
-    var tasks = res.data || [];
+    var tasks = (res.data || []).filter(function(t){ return t.task_type !== 'push_dingtalk' && t.task_type !== 'departed_scan'; });
     var html = tasks.map(function(t){
       var statusTag = t.enabled ? '<span style="color:var(--c-success);font-weight:500">● 启用</span>' : '<span style="color:var(--c-muted)">○ 禁用</span>';
       var lastRun = fmtDate(t.last_run);

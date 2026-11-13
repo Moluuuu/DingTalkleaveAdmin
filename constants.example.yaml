@@ -3,8 +3,6 @@ dingtalk:
   dept_list_url: "https://oapi.dingtalk.com/topapi/v2/department/listsub"
   user_list_url: "https://oapi.dingtalk.com/topapi/v2/user/list"
   user_detail_url: "https://oapi.dingtalk.com/topapi/v2/user/get"
-  quota_list_url: "https://oapi.dingtalk.com/topapi/attendance/vacation/quota/list"
-  quota_update_url: "https://oapi.dingtalk.com/topapi/attendance/vacation/quota/update"
 
 leave_code: "YOUR_DINGTALK_LEAVE_CODE"
 

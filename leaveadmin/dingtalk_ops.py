@@ -11,13 +11,13 @@ import aiosqlite
 import yaml
 from pathlib import Path
 from leaveadmin.env import load_dotenv, project_root
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from leaveadmin import gateway_client
 from leaveadmin.database import (
     upsert_employee, get_all_employees, update_employee_balance, set_leave_balance_abs, get_leave_balance,
     get_employee_by_userid, add_quota_log, update_quota_log_status,
     add_cron_run, update_cron_run, get_rule_days,
     create_balance_snapshot, get_snapshot_detail, rollback_snapshot, set_department_disabled,
-    create_departed_candidates, get_departed_candidates, confirm_departed_candidate,
     check_leave_balance, deduct_leave_balance, refund_leave_balance,
     parse_leave_start_date, sum_future_reservations, create_future_reservation,
     get_future_reservation_by_ref, cancel_future_reservation,
@@ -25,6 +25,7 @@ from leaveadmin.database import (
     update_employee_hired_date, _add_month, _current_period, needs_hourly_initialization,
     prepare_hourly_monthly_resets, apply_hourly_monthly_reset, mark_hourly_monthly_reset_failed,
     _special_month_index, _is_special_leave_window, _insert_transaction, _sync_current_balance,
+    _leave_balance_kind_clause,
     DB_PATH,
 )
 
@@ -54,36 +55,40 @@ ANNUAL_LUMP_SUM_DEPT_DAYS = {"蔬果品类部": 52}
 CRON_ADJUST_EXCLUDED_DEPTS = UNLIMITED_BALANCE_DEPTS | set(ANNUAL_LUMP_SUM_DEPT_DAYS.keys())
 
 
-def _dept_name(emp: dict) -> str:
-    return (emp or {}).get("dept_name") or ""
+def _dept_names(emp: dict) -> set:
+    names = (emp or {}).get("dept_names") or [(emp or {}).get("dept_name") or ""]
+    return set(names)
 
 
 def is_unlimited_balance_employee(emp: dict) -> bool:
-    return _dept_name(emp) in UNLIMITED_BALANCE_DEPTS
+    return bool(_dept_names(emp) & UNLIMITED_BALANCE_DEPTS)
 
 
 def is_annual_lump_sum_employee(emp: dict) -> bool:
-    return _dept_name(emp) in ANNUAL_LUMP_SUM_DEPT_DAYS
+    return bool(_dept_names(emp) & ANNUAL_LUMP_SUM_DEPT_DAYS.keys())
 
 
 def is_cron_adjust_excluded(emp: dict) -> bool:
     """不参加月初/特殊月份/dept_adjust 等自动额度调整的部门。"""
-    return _dept_name(emp) in CRON_ADJUST_EXCLUDED_DEPTS
+    return bool(_dept_names(emp) & CRON_ADJUST_EXCLUDED_DEPTS)
 
 
 def annual_reset_days_for_employee(emp: dict):
     if is_unlimited_balance_employee(emp):
         return 99
-    return ANNUAL_LUMP_SUM_DEPT_DAYS.get(_dept_name(emp))
-
+    return next((days for name, days in ANNUAL_LUMP_SUM_DEPT_DAYS.items()
+                 if name in _dept_names(emp)), None)
 
 async def carryover_balance_if_missing(userid: str, name: str = "", period: str = None, reason_prefix: str = "月度结转", reason_scope: str = "特殊部门"):
     """缺少当月行时继承最近月份余额；余额、月份标签、镜像和流水原子提交。"""
     period = period or _current_period()
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("BEGIN IMMEDIATE")
+        # 迁移期兼容：旧库没有 kind 列时片段为空，行为与改造前一致。
+        kind_sql, kind_params = await _leave_balance_kind_clause(db)
         cursor = await db.execute(
-            "SELECT balance FROM leave_balances WHERE userid=? AND period=?", (userid, period)
+            "SELECT balance FROM leave_balances WHERE userid=? AND period=?" + kind_sql,
+            (userid, period) + kind_params,
         )
         existing = await cursor.fetchone()
         if existing is not None:
@@ -95,10 +100,13 @@ async def carryover_balance_if_missing(userid: str, name: str = "", period: str 
             return False
 
         cursor = await db.execute(
+            # 区间扫描必须限定公休：年假 period='YYYY' 会落在 'YYYY-MM' 的字符串区间内，
+            # 不隔离时会把年假余额当成"上一月余额"结转到公休。
             "SELECT balance, period FROM leave_balances "
-            "WHERE userid=? AND period>=? AND period<? AND COALESCE(name, '')<>'' "
-            "ORDER BY period DESC LIMIT 1",
-            (userid, _add_month(period, -12), period),
+            "WHERE userid=? AND period>=? AND period<? AND COALESCE(name, '')<>''"
+            + kind_sql +
+            " ORDER BY period DESC LIMIT 1",
+            (userid, _add_month(period, -12), period) + kind_params,
         )
         previous = await cursor.fetchone()
         carry = previous[0] if previous else 0.0
@@ -156,102 +164,49 @@ def load_config():
 
 # ========== 通讯录同步 ==========
 
-DINGTALK_TRANSIENT_ERRCODES = {90018, 88, 40014, 40001}
-
-
-def _is_transient_dingtalk_error(data: dict) -> bool:
-    errcode = data.get("errcode", 0)
-    errmsg = (data.get("errmsg") or "").lower()
-    return (
-        errcode in DINGTALK_TRANSIENT_ERRCODES
-        or "rate" in errmsg
-        or "limit" in errmsg
-        or "too many" in errmsg
-        or "频" in errmsg
-        or "限流" in errmsg
-    )
-
-
-async def _dingtalk_post_with_retry(url: str, token: str, body: dict, op_name: str, timeout: int = 15, max_attempts: int = 4):
-    """钉钉POST请求，遇到限流/瞬时错误退避重试；最终仍返回业务JSON，由调用方决定是否硬失败。"""
-    last_data = None
-    for attempt in range(1, max_attempts + 1):
-        async with httpx.AsyncClient(timeout=timeout) as c:
-            r = await c.post(url + "?access_token=" + token, json=body)
-        data = r.json()
-        last_data = data
-        if data.get("errcode", 0) == 0:
-            return data
-        if attempt >= max_attempts or not _is_transient_dingtalk_error(data):
-            return data
-        delay = min(2 ** (attempt - 1), 8)
-        print(f"[DingTalkRetry] {op_name} 第{attempt}次失败, {delay}s后重试: {data}")
-        await asyncio.sleep(delay)
-    return last_data or {}
-
-
 def _normalize_hired_date(value):
-    """把钉钉 hired_date/create_time 统一成 YYYY-MM-DD。hired_date 可能是毫秒戳数字。"""
-    if value is None or value == "":
+    """入职日期保持原日期；毫秒戳按上海时区解释，不使用创建日期替代。"""
+    if value is None or value == "" or isinstance(value, bool):
         return ""
-    if isinstance(value, (int, float)):
-        # 钉钉 hired_date 是当天 00:00:00 的毫秒戳，按本地日期解释。
-        return datetime.fromtimestamp(float(value) / 1000).strftime("%Y-%m-%d")
-    text = str(value).strip()
-    if not text:
+    try:
+        if isinstance(value, (int, float)) or str(value).strip().isdigit():
+            return datetime.fromtimestamp(float(value) / 1000, timezone(timedelta(hours=8))).date().isoformat()
+        return datetime.fromisoformat(str(value).strip()[:10]).date().isoformat()
+    except (ValueError, TypeError, OverflowError, OSError):
         return ""
-    if text.isdigit():
-        n = int(text)
-        if n > 100000000000:
-            return datetime.fromtimestamp(n / 1000).strftime("%Y-%m-%d")
-    return text[:10] if "T" in text else text[:10]
 
 
-async def _get_all_depts(token, parent_id=1, depth=0):
-    """递归获取所有子部门。任何部门树接口异常都必须硬失败，禁止返回残缺树。"""
-    all_depts = []
-    data = await _dingtalk_post_with_retry(
-        DINGTALK["dept_list_url"], token, {"dept_id": parent_id}, f"拉取子部门 parent={parent_id}"
-    )
-    if data.get("errcode", 0) != 0:
-        raise RuntimeError(f"拉取子部门失败 parent={parent_id}: {data}")
-    subs = data.get("result", [])
-    if not isinstance(subs, list):
-        raise RuntimeError(f"拉取子部门返回格式异常 parent={parent_id}: {data}")
-    for sub in subs:
-        sub_id = sub["dept_id"]
-        sub_name = sub.get("name", "")
-        print(f"[Sync]{'  '*depth} {sub_name} (id={sub_id})")
-        all_depts.append({"dept_id": sub_id, "name": sub_name})
-        await asyncio.sleep(0.15)
-        children = await _get_all_depts(token, sub_id, depth + 1)
-        all_depts.extend(children)
-    return all_depts
+def _department_scope(departments, root_id):
+    allowed = {root_id}
+    while True:
+        children = {dept["dept_id"] for dept in departments if dept["parent_id"] in allowed}
+        expanded = allowed | children
+        if expanded == allowed:
+            return allowed
+        allowed = expanded
+
+
+async def _get_all_depts(token=None, parent_id=1, depth=0):
+    """读取网关部门投影；token/depth 仅保留旧调用兼容，不访问钉钉。"""
+    async with httpx.AsyncClient(timeout=15, follow_redirects=False, trust_env=False) as client:
+        departments = await gateway_client.departments(client)
+    active = [dept for dept in departments if dept["deleted_at"] is None]
+    if parent_id is None:
+        return active
+    root_id = int(parent_id)
+    if root_id not in {dept["dept_id"] for dept in active}:
+        raise ValueError("gateway_root_department_missing")
+    scope = _department_scope(active, root_id)
+    return [dept for dept in active if dept["dept_id"] in scope]
 
 
 async def fetch_user_detail(token: str, userid: str):
-    """调钉钉 /topapi/v2/user/get 获取员工入职日期。
-
-    返回 hired_date 字符串或 None。
-    优先级: hired_date > create_time。
-    """
-    data = await _dingtalk_post_with_retry(
-        DINGTALK["user_detail_url"], token, {"userid": userid}, f"获取用户详情 {userid}"
-    )
-    if data.get("errcode", 0) != 0:
-        print(f"[UserDetail] {userid} 获取失败: {data.get('errmsg', '?')}")
+    """从网关读取入职日期，缺失或非活跃人员返回 None，不回退到 create_time。"""
+    async with httpx.AsyncClient(timeout=15, follow_redirects=False, trust_env=False) as client:
+        result = await gateway_client.user(client, userid)
+    if result["status"] != "active" or result["deleted_at"] is not None:
         return None
-    result = data.get("result", {})
-    hired = _normalize_hired_date(result.get("hired_date"))
-    created = _normalize_hired_date(result.get("create_time"))
-    if hired:
-        print(f"[UserDetail] {userid} hired_date={hired}")
-        return hired
-    if created:
-        print(f"[UserDetail] {userid} hired_date缺失, 用create_time={created}")
-        return created
-    print(f"[UserDetail] {userid} hired_date和create_time均缺失")
-    return None
+    return _normalize_hired_date(result.get("hired_date")) or None
 
 
 async def init_employee_balance(userid: str, category: str, default_quota: float, hired_date: str = None, name: str = ""):
@@ -322,185 +277,113 @@ def _current_period_sync():
 
 
 async def _pull_active_contacts(upsert: bool = True):
-    """拉取钉钉通讯录活跃人员。
+    """完整拉取网关投影后才更新员工；不按缺席自动判定离职。"""
+    departments = await _get_all_depts(None, parent_id=None)
+    dept_by_id = {dept["dept_id"]: dept for dept in departments}
+    root_id = int(ROOT_DEPT_ID)
+    if root_id not in dept_by_id:
+        raise ValueError("gateway_root_department_missing")
+    scope = _department_scope(departments, root_id)
 
-    upsert=True 时写入/更新 employees；upsert=False 时只返回 seen_userids，供离职候选扫描使用。
-    注意：本函数只负责拉取和可选 upsert，绝不做缺席屏蔽。
-    """
-    cfg = load_config()
-    token = await token_manager.get_token(cfg["appKey"], cfg["appSecret"])
-
-    print("[Sync] 递归拉取全部部门...")
-    all_depts = await _get_all_depts(token, ROOT_DEPT_ID)
-    all_depts.insert(0, {"dept_id": ROOT_DEPT_ID, "name": "全公司"})
-    print(f"[Sync] 总部门数: {len(all_depts)}")
+    # 分页失败或游标循环必须在员工写入前失败，不能将残缺快照标记为完整。
+    contacts = []
+    cursor = None
+    cursors = set()
+    async with httpx.AsyncClient(timeout=15, follow_redirects=False, trust_env=False) as client:
+        while True:
+            page = await gateway_client.users(client, cursor)
+            contacts.extend(page["items"])
+            next_cursor = page["next_cursor"]
+            if next_cursor is None:
+                break
+            if next_cursor in cursors:
+                raise ValueError("gateway_repeated_cursor")
+            cursors.add(next_cursor)
+            cursor = next_cursor
 
     seen_userids = set()
-    total = 0
-    dept_user_counts = {}
-    new_employees = []  # 非小时工仍需获取入职日期后初始化
+    dept_user_counts = {str(dept_id): 0 for dept_id in scope}
     new_employee_count = 0
     init_target_count = 0
     init_count = 0
     init_zero_count = 0
     init_failures = []
+    six_day_ids = {str(value) for value in SIX_DAY_DEPT_IDS}
 
-    for dept in all_depts:
-        dept_id = dept["dept_id"]
-        dept_name = dept.get("name", "")
-        cursor = 0
-        has_more = True
-        dept_count = 0
+    for user in contacts:
+        if user["status"] != "active" or user["deleted_at"] is not None:
+            continue
+        dept_ids = list(user["dept_ids"])
+        scoped_ids = [dept_id for dept_id in dept_ids if dept_id in scope]
+        userid = user["userid"]
+        if not scoped_ids or userid in seen_userids:
+            continue
+        seen_userids.add(userid)
+        for dept_id in set(scoped_ids):
+            dept_user_counts[str(dept_id)] += 1
+        if not upsert:
+            continue
 
-        while has_more:
-            user_result = await _dingtalk_post_with_retry(
-                DINGTALK["user_list_url"], token, {"dept_id": dept_id, "cursor": cursor, "size": 100},
-                f"拉取部门人员 dept={dept_id}/{dept_name}"
-            )
-            if user_result.get("errcode", 0) != 0:
-                raise RuntimeError(f"拉取部门人员失败 dept={dept_id}/{dept_name}: {user_result}")
+        name = user["name"]
+        job_title = user.get("title") or ""
+        dept_names = [dept_by_id[dept_id]["name"] for dept_id in dept_ids if dept_id in dept_by_id]
+        # 单部门字段只作旧UI展示，规则匹配始终使用完整归属，不推断主部门。
+        display_dept_id = scoped_ids[0]
+        is_hourly = int(any(kw in job_title or kw in name for kw in HOURLY_KEYWORDS))
+        is_six_day = int(any(str(dept_id) in six_day_ids for dept_id in dept_ids))
+        is_me = int(userid == MY_USERID)
+        category = "hourly" if is_hourly else ("six_day" if is_six_day else "other")
+        if is_me:
+            category = "me"
+        category = USER_CATEGORY_OVERRIDES.get(userid, category)
+        month_type = "special" if datetime.now().month in SPECIAL_MONTHS else "normal"
+        default_quota = await get_rule_days(month_type, category)
+        force_disabled = int(BIANWAI_DEPT in dept_names)
+        hired_date = _normalize_hired_date(user.get("hired_date"))
+        emp = {
+            "userid": userid, "name": name,
+            "dept_id": str(display_dept_id), "dept_name": dept_by_id[display_dept_id]["name"],
+            "dept_ids": dept_ids, "dept_names": dept_names,
+            "job_title": job_title, "hired_date": hired_date,
+            "is_hourly": is_hourly, "is_six_day": is_six_day, "is_me": is_me,
+            "category": category, "default_quota": default_quota,
+            "is_disabled": force_disabled, "disabled_reason": "dept:编外" if force_disabled else "",
+        }
+        is_new, _ = await upsert_employee(emp)
+        if force_disabled:
+            continue
+        if is_new:
+            new_employee_count += 1
+        should_init = is_new or (category == "hourly" and await needs_hourly_initialization(userid))
+        if not should_init:
+            continue
 
-            result = user_result.get("result", {})
-            users = result.get("list", [])
-            has_more = result.get("has_more", False)
-            cursor = result.get("next_cursor", 0)
-
-            for user in users:
-                if user.get("active") is False:
-                    continue
-
-                userid = user.get("userid", "")
-                name = user.get("name", "")
-                job_title = user.get("title", "") or ""
-
-                if not userid:
-                    continue
-
-                if userid in seen_userids:
-                    continue
-                seen_userids.add(userid)
-                dept_count += 1
-
-                is_hourly = 0
-                is_six_day = 0
-                is_me = 0
-                category = "other"
-
-                for kw in HOURLY_KEYWORDS:
-                    if kw in job_title or kw in name:
-                        is_hourly = 1
-                        category = "hourly"
-                        break
-
-                if str(dept_id) in SIX_DAY_DEPT_IDS:
-                    is_six_day = 1
-                    if category == "other":
-                        category = "six_day"
-
-                if userid == MY_USERID:
-                    is_me = 1
-                    category = "me"
-
-                if userid in USER_CATEGORY_OVERRIDES:
-                    category = USER_CATEGORY_OVERRIDES[userid]
-
-                month_type = "special" if datetime.now().month in SPECIAL_MONTHS else "normal"
-                default_quota = await get_rule_days(month_type, category)
-
-                if upsert:
-                    force_disabled = 1 if dept_name == BIANWAI_DEPT else 0
-                    emp = {
-                        "userid": userid,
-                        "name": name,
-                        "dept_id": str(dept_id),
-                        "dept_name": dept_name,
-                        "job_title": job_title,
-                        "is_hourly": is_hourly,
-                        "is_six_day": is_six_day,
-                        "is_me": is_me,
-                        "category": category,
-                        "default_quota": default_quota,
-                        "is_disabled": force_disabled,
-                        "disabled_reason": "dept:编外" if force_disabled else "",
-                    }
-                    is_new, _ = await upsert_employee(emp)
-                    if is_new and not force_disabled:
-                        new_employee_count += 1
-
-                    if not force_disabled and category == "hourly":
-                        # 新员工直接初始化；若之前初始化异常或被0占位行挡住，
-                        # 后续通讯录同步也会按需重试。已经有真实业务流水的0余额不会重发。
-                        should_init = is_new or await needs_hourly_initialization(userid)
-                        if should_init:
-                            init_target_count += 1
-                            try:
-                                hired_date = None
-                                if datetime.now().month in SPECIAL_MONTHS and not is_cron_adjust_excluded(emp):
-                                    stored = await get_employee_by_userid(userid)
-                                    hired_date = (stored or {}).get("hired_date") or await fetch_user_detail(token, userid)
-                                    if hired_date:
-                                        await update_employee_hired_date(userid, hired_date)
-                                initialized_days = await init_employee_balance(
-                                    userid, category,
-                                    5 if not is_cron_adjust_excluded(emp) else default_quota,
-                                    hired_date, name
-                                )
-                                if initialized_days > 0:
-                                    init_count += 1
-                                else:
-                                    init_zero_count += 1
-                                    init_failures.append(
-                                        f"{name}({userid}): 小时工实际余额为{initialized_days}天"
-                                    )
-                            except Exception as e:
-                                init_failures.append(f"{name}({userid}): {e}")
-                                print(f"[Sync] 新员工 {userid} 额度初始化失败: {e}")
-                    elif is_new and not force_disabled:
-                        # 非小时工仍需详情接口提供入职日期后按入职日规则计算。
-                        new_employees.append((userid, name, category, default_quota))
-                total += 1
-
-            await asyncio.sleep(REQUEST_INTERVAL)
-        dept_user_counts[str(dept_id)] = dept_count
-
-    # 为非小时工新员工获取入职日期并初始化额度。
-    if new_employees:
-        print(f"[Sync] 发现 {len(new_employees)} 名非小时工新员工，正在获取入职日期并初始化额度...")
-        for userid, name, category, default_quota in new_employees:
-            try:
-                hired_date = await fetch_user_detail(token, userid)
-                if hired_date:
-                    await update_employee_hired_date(userid, hired_date)
-                initialized_days = await init_employee_balance(userid, category, default_quota, hired_date, name)
-                if initialized_days > 0:
-                    init_count += 1
-                else:
-                    init_failures.append(
-                        f"{name}({userid}): 实际余额为{initialized_days}天"
-                    )
-                await asyncio.sleep(0.5)  # 避免接口限流
-            except Exception as e:
-                init_failures.append(f"{name}({userid}): {e}")
-                print(f"[Sync] 新员工 {userid} 额度初始化失败: {e}")
-
-    if new_employee_count or init_target_count:
-        print(
-            f"[Sync] 新员工额度初始化完成: {init_count}/{init_target_count} 人实际获得额度"
-            + (f"，失败 {len(init_failures)} 人" if init_failures else "")
-        )
+        init_target_count += 1
+        try:
+            if not hired_date:
+                stored = await get_employee_by_userid(userid)
+                hired_date = (stored or {}).get("hired_date") or await fetch_user_detail(None, userid)
+                hired_date = _normalize_hired_date(hired_date)
+            if not hired_date:
+                init_failures.append(f"{name}({userid}): 入职日期缺失或无效，未初始化")
+                continue
+            await update_employee_hired_date(userid, hired_date)
+            quota = 5 if category == "hourly" and not is_cron_adjust_excluded(emp) else default_quota
+            initialized_days = await init_employee_balance(userid, category, quota, hired_date, name)
+            if initialized_days > 0:
+                init_count += 1
+            else:
+                init_zero_count += 1
+                init_failures.append(f"{name}({userid}): 实际余额为{initialized_days}天")
+        except Exception as exc:
+            init_failures.append(f"{name}({userid}): {type(exc).__name__}")
 
     return {
-        "total": total,
-        "seen_userids": seen_userids,
-        "dept_count": len(all_depts),
-        "dept_user_counts": dept_user_counts,
-        "complete": True,
-        "new_employees": new_employee_count,
-        "init_targets": init_target_count,
-        "init_count": init_count,
-        "init_zero": init_zero_count,
-        "init_failed": len(init_failures),
-        "init_failure_details": init_failures[:20],
+        "total": len(seen_userids), "seen_userids": seen_userids,
+        "dept_count": len(scope), "dept_user_counts": dept_user_counts, "complete": True,
+        "new_employees": new_employee_count, "init_targets": init_target_count,
+        "init_count": init_count, "init_zero": init_zero_count,
+        "init_failed": len(init_failures), "init_failure_details": init_failures[:20],
     }
 
 
@@ -510,51 +393,6 @@ async def sync_contacts():
     bianwai_count = await set_department_disabled([BIANWAI_DEPT], True, "dept:编外")
     print(f"[Sync] 同步完成，共 {result['total']} 人；离职缺席不在本任务处理；编外屏蔽规则覆盖 {bianwai_count} 人")
     return result["total"]
-
-
-async def scan_departed_candidates(config: dict = None, operator: str = "cron"):
-    """扫描离职/缺席候选。
-
-    该任务只生成候选，不直接屏蔽。config.auto_confirm=True 时才自动确认，并且逐条写审计。
-    """
-    config = config or {}
-    auto_confirm = bool(config.get("auto_confirm", False))
-    source_run_id = config.get("source_run_id") or f"departed_scan_{datetime.now().strftime('%Y%m%d%H%M%S')}"
-    result = await _pull_active_contacts(upsert=False)
-
-    if not result.get("complete") or not result.get("seen_userids"):
-        return {"ok": False, "message": "通讯录拉取不完整，已跳过", "created": 0, "updated": 0, "auto_confirmed": 0}
-
-    candidate_result = await create_departed_candidates(
-        result["seen_userids"],
-        source_run_id=source_run_id,
-        reason="离职候选扫描：本次完整通讯录未出现",
-        raw_meta={"dept_count": result.get("dept_count"), "total": result.get("total")},
-    )
-
-    auto_confirmed = 0
-    if auto_confirm:
-        candidates = await get_departed_candidates(status="pending", limit=1000)
-        for cand in candidates:
-            confirm = await confirm_departed_candidate(
-                cand["id"],
-                operator=operator or "cron-auto",
-                note="自动屏蔽离职候选人(开关开启)",
-                auto=True,
-            )
-            if confirm.get("ok"):
-                auto_confirmed += 1
-
-    return {
-        "ok": True,
-        "message": "离职候选扫描完成",
-        "source_run_id": source_run_id,
-        "created": candidate_result.get("created", 0),
-        "updated": candidate_result.get("updated", 0),
-        "total_candidates": candidate_result.get("total", 0),
-        "auto_confirmed": auto_confirmed,
-        "scanned": result.get("total", 0),
-    }
 
 
 # ========== 余额查询 ==========
@@ -812,7 +650,7 @@ async def dept_adjust_batch(config: dict):
         if emp.get("is_disabled") or is_cron_adjust_excluded(emp):
             continue
         hit = False
-        if depts and emp.get("dept_name") in depts:
+        if depts and _dept_names(emp).intersection(depts):
             hit = True
         if categories and emp.get("category") in categories:
             hit = True
@@ -877,31 +715,6 @@ async def refresh_all_balances():
 
 # ========== 余额调整 ==========
 
-async def set_balance(token, userid, new_balance_days, reason, operator, batch_id):
-    """设绝对值余额"""
-    now = datetime.now()
-    start_ms = int(datetime(now.year, now.month, 1).timestamp() * 1000)
-    end_ms = int(datetime(now.year, now.month + 1, 1).timestamp() * 1000) - 1
-    cycle = f"{now.year}-M-{now.month}"
-    quota_per_day = int(round(new_balance_days * 100))
-
-    body = {
-        "op_userid": OP_USERID,
-        "leave_quotas": {
-            "start_time": start_ms,
-            "reason": reason,
-            "quota_num_per_day": quota_per_day,
-            "quota_cycle": cycle,
-            "end_time": end_ms,
-            "leave_code": LEAVE_CODE,
-            "quota_num_per_hour": 0,
-            "userid": userid
-        }
-    }
-    d = await _dingtalk_post_with_retry(
-        DINGTALK["quota_update_url"], token, body, f"更新公休额度 {userid}", timeout=15
-    )
-    return d.get("errcode") == 0, d
 
 
 async def adjust_balance(userid, delta_days, reason, operator="admin"):
@@ -1140,38 +953,3 @@ async def annual_dept_reset(config: dict = None):
     if failed > 0:
         await send_notify("特殊部门年度额度重置异常", f"### 年度额度重置结果\n- 状态: {status}\n- 总数: {len(employees)}\n- 成功: {success}\n- 失败: {failed}\n- 跳过: {skipped}\n- 失败详情(前5): {'; '.join(fail_detail[:5]) or '无'}")
     return {"total": len(employees), "success": success, "failed": failed, "skipped": skipped, "batch_id": batch_id}
-
-
-async def push_balances_to_dingtalk():
-    """凌晨定时:把 leave_balances 真实额度全量推到钉钉侧(唯一与钉钉交互点)"""
-    cfg = load_config()
-    token = await token_manager.get_token(cfg["appKey"], cfg["appSecret"])
-    employees = await get_all_employees()
-    cron_id = await add_cron_run("push_dingtalk", "running", "全量推钉钉")
-
-    total = len(employees)
-    success = 0
-    failed = 0
-    fail_detail = []
-    for emp in employees:
-        uid = emp["userid"]
-        try:
-            bal = await get_leave_balance(uid)
-            new_balance_days = bal["balance"] / 100
-            ok, resp = await set_balance(token, uid, new_balance_days, "凌晨同步推钉钉", "cron_push", f"push_{int(time.time())}")
-            if ok:
-                success += 1
-            else:
-                failed += 1
-                fail_detail.append(f"{emp['name']}: {resp}")
-        except Exception as e:
-            failed += 1
-            fail_detail.append(f"{emp['name']}: {str(e)}")
-        await asyncio.sleep(REQUEST_INTERVAL)
-
-    status = "success" if failed == 0 else ("partial" if success > 0 else "failed")
-    await update_cron_run(cron_id, status, "; ".join(fail_detail[:5]), total, success, failed, 0)
-    print(f"[PushDingtalk] 完成 {total}人 成功{success} 失败{failed}")
-    if failed > 0:
-        await send_notify("凌晨推钉钉异常", f"### 推钉钉结果\n- 状态: {status}\n- 总数: {total}\n- 成功: {success}\n- 失败: {failed}\n- 失败详情(前5): {'; '.join(fail_detail[:5]) or '无'}")
-    return {"total": total, "success": success, "failed": failed}

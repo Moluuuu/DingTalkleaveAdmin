@@ -621,13 +621,25 @@ def _scalar(conn: sqlite3.Connection, sql: str, default: Any = 0) -> Any:
     except sqlite3.Error:
         return default
 
+def _leave_balances_has_kind(conn: sqlite3.Connection) -> bool:
+    """迁移期兼容：判断备份库的 leave_balances 是否已有 kind 列。"""
+    try:
+        rows = conn.execute("PRAGMA table_info(leave_balances)").fetchall()
+    except sqlite3.Error:
+        return False
+    return any(row[1] == "kind" for row in rows)
+
 
 def build_manifest(db_path: Path, source_host: str | None = None) -> Dict[str, Any]:
     conn = sqlite3.connect(str(db_path))
     try:
-        period = _scalar(conn, "SELECT MAX(period) FROM leave_balances", dt.datetime.now().strftime("%Y-%m"))
+        # 迁移期兼容：备份清单是恢复校验基准，必须只统计公休行。
+        # 否则计数变成"所有假种总行数"；且新年度只有年假行时 MAX(period) 会返回 'YYYY' 非法格式。
+        public_scope = " WHERE kind='public'" if _leave_balances_has_kind(conn) else ""
+        period = _scalar(conn, f"SELECT MAX(period) FROM leave_balances{public_scope}",
+                         dt.datetime.now().strftime("%Y-%m"))
         employees_active = _scalar(conn, "SELECT COUNT(*) FROM employees WHERE COALESCE(is_disabled,0)=0", 0)
-        leave_balance_rows = _scalar(conn, "SELECT COUNT(*) FROM leave_balances", 0)
+        leave_balance_rows = _scalar(conn, f"SELECT COUNT(*) FROM leave_balances{public_scope}", 0)
         latest_transaction_id = _scalar(conn, "SELECT MAX(id) FROM balance_transactions", 0)
     finally:
         conn.close()

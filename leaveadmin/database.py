@@ -52,6 +52,8 @@ async def init_db():
             "ALTER TABLE employees ADD COLUMN is_disabled INTEGER DEFAULT 0",
             "ALTER TABLE employees ADD COLUMN disabled_reason TEXT DEFAULT ''",
             "ALTER TABLE employees ADD COLUMN hired_date TEXT DEFAULT ''",
+            "ALTER TABLE employees ADD COLUMN dept_ids_json TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE employees ADD COLUMN dept_names_json TEXT NOT NULL DEFAULT '[]'",
         ):
             try:
                 await db.execute(alter_sql)
@@ -297,6 +299,11 @@ async def init_db():
                 updated_at TEXT
             )
         """)
+        # 保留旧任务及历史，但永久停用已废止的外发/缺席扫描通道。
+        await db.execute(
+            "UPDATE scheduled_tasks SET enabled=?, updated_at=? WHERE task_type IN (?, ?)",
+            (0, datetime.now().isoformat(), "push_dingtalk", "departed_scan"),
+        )
         # 预置默认任务(幂等:按name+task_type判断,已存在则跳过)
         defaults_tasks = [
             ("全员公休余额刷新", "refresh_all", "20 1 * * *", "{}"),
@@ -304,7 +311,6 @@ async def init_db():
             ("月初公休额度发放", "monthly_assign", "0 2 1 * *", '{"month_type":"auto"}'),
             ("下月公休预占扣减", "apply_future_reservations", "20 2 1 * *", '{}'),
             ("特殊部门年度额度重置", "annual_dept_reset", "0 2 1 3 *", '{}'),
-            ("离职候选扫描", "departed_scan", "35 1 * * *", '{"auto_confirm":false}'),
             ("钉盘小时备份", "dingpan_backup", "7 * * * *", '{"keep":24}'),
         ]
         for name, ttype, cron, cfg in defaults_tasks:
@@ -321,6 +327,28 @@ async def init_db():
         await db.execute(attendance_effect_send_schema)
         await db.execute(attendance_cancel_schema)
         await db.commit()
+
+
+# ========== 多假种迁移期兼容: leave_balances.kind ==========
+
+async def _has_leave_balance_kind(db) -> bool:
+    """判断当前库的 leave_balances 是否已有 kind 列（迁移由 schema 批次负责，本批次不改 DDL）。
+
+    没有 kind 列的旧库必须继续按原行为工作，因此调用方不得硬编码 "AND kind=?"。
+    """
+    cursor = await db.execute("PRAGMA table_info(leave_balances)")
+    rows = await cursor.fetchall()
+    return any(row[1] == "kind" for row in rows)
+
+
+async def _leave_balance_kind_clause(db, kind: str = "public", column: str = "kind"):
+    """返回 (SQL 片段, 参数元组) 供拼接；kind 列不存在时返回空片段 + 空元组。
+
+    只用于隔离查询/写入范围，不改变未迁移库的现有语义。
+    """
+    if await _has_leave_balance_kind(db):
+        return f" AND {column}=?", (kind,)
+    return "", ()
 
 
 # ========== 余额快照(危险操作前自动备份) ==========
@@ -373,9 +401,12 @@ async def create_balance_snapshot(batch_id: str, snapshot_type: str = "pre_opera
             leave_bal_map = {}
             if target_userids:
                 lb_placeholders = ",".join("?" * len(target_userids))
+                # 迁移期兼容：快照只取公休行，否则年假余额会被存成公休快照并回滚回来。
+                snap_kind_sql, snap_kind_params = await _leave_balance_kind_clause(db)
                 lb_cursor = await db.execute(
-                    f"SELECT userid, balance, name FROM leave_balances WHERE period=? AND userid IN ({lb_placeholders})",
-                    [period] + target_userids
+                    f"SELECT userid, balance, name FROM leave_balances WHERE period=? AND userid IN ({lb_placeholders})"
+                    + snap_kind_sql,
+                    [period] + target_userids + list(snap_kind_params)
                 )
                 lb_rows = await lb_cursor.fetchall()
                 for r in lb_rows:
@@ -617,9 +648,12 @@ async def rollback_snapshot(batch_id: str, operator: str = "rollback"):
             rollback_batch_id = f"rollback_{uuid.uuid4().hex}"
             pre_rollback_expires = (now + timedelta(hours=12)).isoformat()
 
+            # 迁移期兼容：只读公休行；否则快照/回滚会把年假余额当成公休。
+            read_kind_sql, read_kind_params = await _leave_balance_kind_clause(db)
             lb_cursor = await db.execute(
-                f"SELECT userid, balance, name FROM leave_balances WHERE period=? AND userid IN ({placeholders})",
-                [snapshot_period] + userids
+                f"SELECT userid, balance, name FROM leave_balances WHERE period=? AND userid IN ({placeholders})"
+                + read_kind_sql,
+                [snapshot_period] + userids + list(read_kind_params)
             )
             lb_rows = await lb_cursor.fetchall()
             current_lb_map = {row["userid"]: dict(row) for row in lb_rows}
@@ -682,9 +716,12 @@ async def rollback_snapshot(batch_id: str, operator: str = "rollback"):
                     """, (uid, name, target_bal_x100, snapshot_period, now_iso, now_iso))
                 else:
                     # 快照时无当期行：删除可能被新建的当期行，保留无行语义，避免破坏惰性结转
+                    # 迁移期兼容：只删公休行。年假行不是本快照的恢复对象，
+                    # 不隔离会把年假余额一起删掉且不留任何痕迹。
+                    delete_kind_sql, delete_kind_params = await _leave_balance_kind_clause(db)
                     await db.execute(
-                        "DELETE FROM leave_balances WHERE userid=? AND period=?",
-                        (uid, snapshot_period)
+                        "DELETE FROM leave_balances WHERE userid=? AND period=?" + delete_kind_sql,
+                        (uid, snapshot_period) + delete_kind_params
                     )
 
                 # 恢复员工镜像 employees (不丢精度)
@@ -764,6 +801,15 @@ async def get_snapshot_detail(batch_id: str):
 
 # ========== 人员 ==========
 
+def _employee_dict(row):
+    emp = dict(row)
+    legacy_id = str(emp.get("dept_id") or "")
+    legacy_ids = [int(legacy_id) if legacy_id.isdecimal() else legacy_id] if legacy_id else []
+    emp["dept_ids"] = json.loads(emp.pop("dept_ids_json", "[]") or "[]") or legacy_ids
+    emp["dept_names"] = json.loads(emp.pop("dept_names_json", "[]") or "[]") or ([emp["dept_name"]] if emp.get("dept_name") else [])
+    return emp
+
+
 async def upsert_employee(emp: dict):
     """新增/更新员工。
 
@@ -778,6 +824,11 @@ async def upsert_employee(emp: dict):
     forced_disabled = 1 if emp.get("is_disabled") else 0
     disabled_reason = emp.get("disabled_reason", "") if forced_disabled else ""
     hired_date = emp.get("hired_date", "") or ""
+    dept_ids, dept_names = emp.get("dept_ids", []), emp.get("dept_names", [])
+    if not isinstance(dept_ids, list) or any(type(value) is not int for value in dept_ids):
+        raise ValueError("dept_ids must be a list of integers")
+    if not isinstance(dept_names, list) or any(not isinstance(value, str) for value in dept_names):
+        raise ValueError("dept_names must be a list of strings")
     async with aiosqlite.connect(DB_PATH) as db:
         # 检测是否新员工
         cursor = await db.execute("SELECT 1 FROM employees WHERE userid=?", (emp["userid"],))
@@ -785,10 +836,11 @@ async def upsert_employee(emp: dict):
         is_new = existing is None
 
         await db.execute("""
-            INSERT INTO employees (userid, name, dept_id, dept_name, job_title, is_hourly, is_six_day, is_me, category, default_quota, is_disabled, disabled_reason, hired_date, synced_at, updated_at)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            INSERT INTO employees (userid, name, dept_id, dept_name, job_title, is_hourly, is_six_day, is_me, category, default_quota, is_disabled, disabled_reason, hired_date, synced_at, updated_at, dept_ids_json, dept_names_json)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(userid) DO UPDATE SET
                 name=excluded.name, dept_id=excluded.dept_id, dept_name=excluded.dept_name,
+                dept_ids_json=excluded.dept_ids_json, dept_names_json=excluded.dept_names_json,
                 job_title=excluded.job_title, is_hourly=excluded.is_hourly, is_six_day=excluded.is_six_day,
                 is_me=excluded.is_me, category=excluded.category, default_quota=excluded.default_quota,
                 is_disabled=CASE
@@ -810,7 +862,8 @@ async def upsert_employee(emp: dict):
             emp["userid"], emp["name"], emp.get("dept_id",""), emp.get("dept_name",""),
             emp.get("job_title",""), emp.get("is_hourly",0), emp.get("is_six_day",0),
             emp.get("is_me",0), emp.get("category","other"), emp.get("default_quota",4),
-            forced_disabled, disabled_reason, hired_date, now, now
+            forced_disabled, disabled_reason, hired_date, now, now,
+            json.dumps(dept_ids), json.dumps(dept_names, ensure_ascii=False),
         ))
         await db.commit()
     return (is_new, emp["userid"])
@@ -848,11 +901,16 @@ async def mark_absent_employees_disabled(active_userids: set):
 async def set_department_disabled(dept_names: list, disabled: bool = True, reason: str = "dept_rule"):
     if not dept_names:
         return 0
-    placeholders = ",".join("?" * len(dept_names))
+    names = set(dept_names)
+    employees = await get_all_employees(include_disabled=True)
+    userids = [emp["userid"] for emp in employees if names.intersection(emp["dept_names"])]
+    if not userids:
+        return 0
+    placeholders = ",".join("?" * len(userids))
     async with aiosqlite.connect(DB_PATH) as db:
         cursor = await db.execute(
-            f"UPDATE employees SET is_disabled=?, disabled_reason=?, updated_at=? WHERE dept_name IN ({placeholders})",
-            [1 if disabled else 0, reason if disabled else "", datetime.now().isoformat()] + list(dept_names)
+            f"UPDATE employees SET is_disabled=?, disabled_reason=?, updated_at=? WHERE userid IN ({placeholders})",
+            [1 if disabled else 0, reason if disabled else "", datetime.now().isoformat()] + userids,
         )
         await db.commit()
         return cursor.rowcount
@@ -867,17 +925,13 @@ async def get_all_employees(include_disabled=False):
         sql += " ORDER BY dept_name, name"
         cursor = await db.execute(sql)
         rows = await cursor.fetchall()
-        return [dict(r) for r in rows]
+        return [_employee_dict(r) for r in rows]
 
 
 async def get_depts():
-    """获取所有部门(去重,排除已屏蔽)"""
-    async with aiosqlite.connect(DB_PATH) as db:
-        cursor = await db.execute(
-            "SELECT DISTINCT dept_name FROM employees WHERE dept_name != '' AND is_disabled=0 ORDER BY dept_name"
-        )
-        rows = await cursor.fetchall()
-        return [r[0] for r in rows]
+    """获取完整部门集合(去重,排除已屏蔽)。"""
+    employees = await get_all_employees()
+    return sorted({name for emp in employees for name in emp["dept_names"] if name})
 
 
 async def get_jobs():
@@ -898,16 +952,14 @@ async def get_employees_by_filter(dept=None, job=None, include_disabled=False):
         params = []
         if not include_disabled:
             sql += " AND is_disabled=0"
-        if dept:
-            sql += " AND dept_name=?"
-            params.append(dept)
         if job:
             sql += " AND job_title=?"
             params.append(job)
         sql += " ORDER BY dept_name, name"
         cursor = await db.execute(sql, params)
         rows = await cursor.fetchall()
-        return [dict(r) for r in rows]
+        employees = [_employee_dict(r) for r in rows]
+        return [emp for emp in employees if not dept or dept in emp["dept_names"]]
 
 
 async def update_employee_balance(userid: str, balance: float):
@@ -955,7 +1007,7 @@ async def get_employee_by_userid(userid: str):
         db.row_factory = aiosqlite.Row
         cursor = await db.execute("SELECT * FROM employees WHERE userid=?", (userid,))
         row = await cursor.fetchone()
-        return dict(row) if row else None
+        return _employee_dict(row) if row else None
 
 
 # ========== 离职/缺席候选审核 ==========
@@ -1585,8 +1637,16 @@ async def cancel_future_reservation(ref_id: str, reason: str = "", *, expected_s
         if userid is not None and existing["userid"] != userid:
             return {"ok": False, "message": "预占人员与请求不一致"}
         status = existing["status"]
+        current_period = _current_period()
+        special_cross_period = False
         if cancellation_period is not None:
-            if (cancellation_period != _current_period() or existing['target_period'] != cancellation_period
+            if cancellation_period != current_period:
+                try:
+                    special_cross_period = _is_special_leave_window(current_period, cancellation_period)
+                except (IndexError, ValueError):
+                    pass
+            if ((cancellation_period != current_period and not special_cross_period)
+                    or existing['target_period'] != cancellation_period
                     or cancellation_days is None or not math.isfinite(cancellation_days)
                     or cancellation_days <= 0 or existing['days'] != cancellation_days):
                 raise ValueError('销假月份或原预占金额不符')
@@ -1625,7 +1685,7 @@ async def cancel_future_reservation(ref_id: str, reason: str = "", *, expected_s
             )
             if await cursor.fetchone():
                 return {"ok": False, "message": "预占已有退款流水但状态未取消，需核对后处理"}
-            period = existing["target_period"]
+            period = current_period if special_cross_period else existing["target_period"]
             cursor = await db.execute(
                 "SELECT balance, name FROM leave_balances WHERE userid=? AND period=?",
                 (existing["userid"], period),
@@ -2040,13 +2100,15 @@ async def reset_leave_balance(userid: str, days: float, month_type: str = "norma
     return {"ok": True, "balance": days, "message": f"重置为{days}天(原{current}天)"}
 
 
-async def get_all_leave_balances(period: str = None):
-    """查全员某月余额"""
+async def get_all_leave_balances(period: str = None, kind: str = "public"):
+    """查全员某月余额（只返回指定假种；库中尚无 kind 列时行为与改造前一致）。"""
     period = period or _current_period()
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
+        kind_sql, kind_params = await _leave_balance_kind_clause(db, kind)
         cursor = await db.execute(
-            "SELECT * FROM leave_balances WHERE period=? ORDER BY name", (period,)
+            "SELECT * FROM leave_balances WHERE period=?" + kind_sql + " ORDER BY name",
+            (period,) + kind_params,
         )
         rows = await cursor.fetchall()
         return [dict(r) for r in rows]
