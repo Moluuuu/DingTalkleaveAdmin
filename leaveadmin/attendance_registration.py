@@ -49,8 +49,7 @@ def require_attendance_scope(*, instance_id, process_code='', event_id='', corp_
         return False
     expected = os.getenv('LEAVEADMIN_ATTENDANCE_PROCESS_CODE', '')
     if (not expected or process_code != expected or not event_id.strip()
-            or corp_id != os.getenv('LEAVEADMIN_ATTENDANCE_CORP_ID', '')
-            or not os.getenv('LEAVEADMIN_ATTENDANCE_USERIDS', '').strip()):
+            or corp_id != os.getenv('LEAVEADMIN_ATTENDANCE_CORP_ID', '')):
         raise PermissionError('审批不在当前授权处理范围')
     return True
 
@@ -62,7 +61,7 @@ def require_scoped_person(response):
         raise ValueError('休假人必须唯一')
     userid = people[0].get('emplId')
     allowed = {v.strip() for v in os.getenv('LEAVEADMIN_ATTENDANCE_USERIDS', '').split(',') if v.strip()}
-    if not isinstance(userid, str) or userid not in allowed or fields['userid'].get('value') != userid:
+    if not isinstance(userid, str) or (allowed and userid not in allowed) or fields['userid'].get('value') != userid:
         raise PermissionError('休假人不在授权处理范围')
 
 

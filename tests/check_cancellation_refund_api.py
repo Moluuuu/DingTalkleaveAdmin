@@ -34,6 +34,10 @@ with tempfile.TemporaryDirectory() as directory:
         with sqlite3.connect(database.DB_PATH) as conn:
             return conn.execute(query, params).fetchall()
 
+    def ledger_snapshot():
+        return tuple(sql(f'SELECT * FROM {table} ORDER BY rowid') for table in
+                     ('employees', 'leave_balances', 'balance_transactions'))
+
     with TestClient(main.app) as client:
         month = database._current_period()
         sql("INSERT INTO employees(userid,name,current_balance) VALUES('test-user','Test',1)")
@@ -58,4 +62,49 @@ with tempfile.TemporaryDirectory() as directory:
         assert sql("SELECT balance FROM leave_balances WHERE userid='test-user'") == [(150.0,)]
         assert sql("SELECT COUNT(*) FROM balance_transactions WHERE action='refund'") == [(1,)]
         assert body['cancellation_id'] in sql("SELECT reason FROM balance_transactions WHERE action='refund'")[0][0]
+        scopes = [
+            ('restricted', 'listed-user', False),
+            ('exact-match', '{userid}-extra', False),
+            ('unset', None, True),
+            ('empty', '', True),
+            ('whitespace', ' \t ', True),
+            ('empty-items', ' ,\t, , ', True),
+            ('trimmed', ' listed-user, {userid} , , ', True),
+        ]
+        for index, (label, scope, permitted) in enumerate(scopes):
+            userid = f'scope-user-{index}'
+            if scope is None:
+                os.environ.pop('LEAVEADMIN_CANCELLATION_USERIDS', None)
+            else:
+                os.environ['LEAVEADMIN_CANCELLATION_USERIDS'] = scope.format(userid=userid)
+            sql('INSERT INTO employees(userid,name,current_balance) VALUES(?,?,1)', (userid, 'Test'))
+            sql(f'INSERT INTO leave_balances(userid,name,balance,period{kind_column}) VALUES(?,?,100,?{kind_value})',
+                (userid, 'Test', month))
+            scope_ref = 'employee:' + str(uuid4())
+            sql('''INSERT INTO balance_transactions(userid,name,action,days,balance_before,balance_after,ref_id,created_at)
+                VALUES (?,?,'deduct',-50,150,100,?,?)''', (userid, 'Test', scope_ref, month+'-01T08:00:00'))
+            scope_body = dict(userid=userid, days=50, ref_id=scope_ref, period=month, cancellation_id=str(uuid4()))
+            before = ledger_snapshot()
+            for credential in (None, 'synthetic-wrong', 'synthetic-admin'):
+                rejected_headers = {'X-Auth': 'synthetic-admin'}
+                if credential is not None:
+                    rejected_headers['X-Cancellation-Auth'] = credential
+                assert client.post(route, json=scope_body, headers=rejected_headers).status_code == 403, label
+                assert ledger_snapshot() == before, label
+            for credential in (None, 'synthetic-wrong'):
+                rejected_headers = {'X-Cancellation-Auth': 'synthetic-cancellation'}
+                if credential is not None:
+                    rejected_headers['X-Auth'] = credential
+                assert client.post(route, json=scope_body, headers=rejected_headers).status_code == 401, label
+                assert ledger_snapshot() == before, label
+            response = client.post(route, json=scope_body, headers=headers)
+            if not permitted:
+                assert response.status_code == 403, label
+                assert ledger_snapshot() == before, label
+                continue
+            assert response.status_code == 200 and response.json()['data']['ok'] is True, label
+            assert client.post(route, json=scope_body, headers=headers).json()['data']['ok'] is True, label
+            assert sql('SELECT balance FROM leave_balances WHERE userid=?', (userid,)) == [(150.0,)], label
+            assert sql("SELECT COUNT(*) FROM balance_transactions WHERE ref_id=? AND action='refund'", (scope_ref,)) == [(1,)], label
+        print('PASS: unset/empty/whitespace/empty-item scopes refund once; trimmed/exact nonempty scopes; both credentials enforced; rejected ledger unchanged')
         print('PASS: real local API/SQLite; shared credential refused; user scope; whole-amount/month gates; one refund; cancellation id recorded')

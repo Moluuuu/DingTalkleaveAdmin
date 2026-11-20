@@ -531,8 +531,9 @@ async def api_refund_cancelled(req: CancellationRefundRequest, request: Request)
     if (not secret or secret == AUTH_PASSWORD or not hmac.compare_digest(
             request.headers.get('X-Cancellation-Auth', '').encode(), secret.encode())):
         raise HTTPException(status_code=403, detail='销假返还服务凭据无效')
-    allowed = os.getenv('LEAVEADMIN_CANCELLATION_USERIDS', '').split(',')
-    if req.userid not in allowed:
+    raw = (os.getenv('LEAVEADMIN_CANCELLATION_USERIDS') or '').strip()
+    allowed = {v.strip() for v in raw.split(',') if v.strip()}
+    if allowed and req.userid not in allowed:
         raise HTTPException(status_code=403, detail='不在销假返还范围')
     try:
         if not req.ref_id.startswith('employee:'):
