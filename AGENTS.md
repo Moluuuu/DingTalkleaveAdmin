@@ -70,3 +70,19 @@ MSYS_NO_PATHCONV=1 wsl.exe -d Ubuntu-24.04 -u postgres \
 - 生产 `leaveadmin` / `leaveadmin-scheduler` 均 `active` + `enabled`
 - 数据库已迁移到多假种 schema（`leave_balances` 主键含 `kind`）
 - 数据规模参考（2026-11-13 迁移时）：`leave_balances` 5939 行、`balance_transactions` 24538 行、`quota_logs` 7455 行、`quota_rules` 8 行
+
+<!-- TRELLIS:START -->
+## Trellis
+
+本项目由 Trellis 管理。工作知识在 `.trellis/`：
+
+- `.trellis/workflow.md` —— 开发阶段、何时创建任务、技能路由
+- `.trellis/spec/` —— 按包/层划分的编码规范（写某一层的代码前先读）
+- `.trellis/workspace/` —— 每个开发者的日志与会话轨迹
+- `.trellis/tasks/` —— 活跃与归档任务（PRD、调研、jsonl 上下文）
+
+如果本平台有 Trellis 命令（`/trellis-start`、`/trellis-continue`、`/trellis-finish-work`），优先使用命令而不是手工步骤。
+非 Pi 平台的辅助资产可能在 `.agents/skills/`。
+
+由 Trellis 管理。本块之外的编辑会被保留；本块之内的内容在将来 `trellis update` 时可能被覆盖。
+<!-- TRELLIS:END -->
