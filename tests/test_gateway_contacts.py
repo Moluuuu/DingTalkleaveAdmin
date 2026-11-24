@@ -122,7 +122,7 @@ def test_incomplete_pagination_never_upserts(gateway_http, monkeypatch, second_p
 
     async def forbidden(*args, **kwargs):
         raise AssertionError("partial snapshot must not write employees")
-    monkeypatch.setattr(dingtalk_ops, "upsert_employee", forbidden)
+    monkeypatch.setattr(dingtalk_ops, "_upsert_contact_projection", forbidden)
     install_contacts(gateway_http, [contact()], {
         None: {"items": [contact()], "next_cursor": "u1"}, "u1": second_page,
     })

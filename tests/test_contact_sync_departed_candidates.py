@@ -64,9 +64,14 @@ def test_departed_candidate_requires_confirmation_before_disabling(tmp_path, mon
     asyncio.run(scenario())
 
 
-def test_sync_contacts_only_upserts_and_never_auto_disables(monkeypatch):
+def test_sync_contacts_only_upserts_and_never_auto_disables(monkeypatch, tmp_path):
     import httpx
-    from leaveadmin import dingtalk_ops
+    from leaveadmin import database, dingtalk_ops
+
+    monkeypatch.setattr(database, "DB_PATH", tmp_path / "sync.db")
+    monkeypatch.setattr(dingtalk_ops, "DB_PATH", database.DB_PATH)
+    asyncio.run(database.init_db())
+    real_upsert = dingtalk_ops._upsert_contact_projection
 
     assert not hasattr(dingtalk_ops, "scan_departed_candidates")
 
@@ -86,7 +91,7 @@ def test_sync_contacts_only_upserts_and_never_auto_disables(monkeypatch):
         assert request.url.path == "/contacts/users"
         return httpx.Response(200, json={"items": [{
             "userid": "u_seen", "name": "仍在职", "title": "员工",
-            "status": "active", "deleted_at": None, "hired_date": None, "dept_ids": [2, 3],
+            "status": "active", "deleted_at": None, "hired_date": "2026-06-03", "dept_ids": [2, 3],
         }], "next_cursor": None})
 
     real_client = httpx.AsyncClient
@@ -94,9 +99,9 @@ def test_sync_contacts_only_upserts_and_never_auto_disables(monkeypatch):
     def mock_client(**kwargs):
         return real_client(transport=httpx.MockTransport(handler), **kwargs)
 
-    async def fake_upsert(emp):
+    async def fake_upsert(db, emp):
         calls["upsert"].append(emp)
-        return False, emp["userid"]
+        return await real_upsert(db, emp)
 
     async def fake_get_rule_days(month_type, category):
         return 4
@@ -110,7 +115,7 @@ def test_sync_contacts_only_upserts_and_never_auto_disables(monkeypatch):
     monkeypatch.setenv("GATEWAY_CLIENT_SECRET", "test-secret")
     monkeypatch.setattr(dingtalk_ops, "ROOT_DEPT_ID", 1)
     monkeypatch.setattr(dingtalk_ops.httpx, "AsyncClient", mock_client)
-    monkeypatch.setattr(dingtalk_ops, "upsert_employee", fake_upsert)
+    monkeypatch.setattr(dingtalk_ops, "_upsert_contact_projection", fake_upsert)
     monkeypatch.setattr(dingtalk_ops, "get_rule_days", fake_get_rule_days)
     monkeypatch.setattr(dingtalk_ops, "set_department_disabled", fake_set_department_disabled)
 

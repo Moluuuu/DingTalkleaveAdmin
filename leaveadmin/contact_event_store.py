@@ -2,6 +2,7 @@
 import hashlib
 import json
 import logging
+import time
 from datetime import datetime
 
 import aiosqlite
@@ -10,6 +11,8 @@ import httpx
 from leaveadmin import database, gateway_client
 
 LOG = logging.getLogger('leaveadmin.contact_event_store')
+# A slow lookup or lock wait must not authorize deletion from an old sample.
+_DEPARTURE_SAMPLE_MAX_AGE = 5.0
 
 
 class ContactEventConflict(ValueError):
@@ -25,6 +28,7 @@ async def employee_projection(userid):
         departments = await gateway_client.departments(http)
     if user["status"] != "active" or user["deleted_at"] is not None:
         raise ValueError("contact_not_active")
+    departments = [dept for dept in departments if dept["deleted_at"] is None]
     by_id = {dept["dept_id"]: dept for dept in departments}
     root_id = int(sync.ROOT_DEPT_ID)
     if root_id not in by_id:
@@ -43,7 +47,7 @@ async def employee_projection(userid):
     is_me = int(userid == sync.MY_USERID)
     category = "me" if is_me else "hourly" if hourly else "six_day" if six_day else "other"
     category = sync.USER_CATEGORY_OVERRIDES.get(userid, category)
-    month_type = "special" if datetime.now().month in sync.SPECIAL_MONTHS else "normal"
+    month_type = sync._target_month_type(sync._current_period_sync())
     disabled = int(sync.BIANWAI_DEPT in names)
     return {
         "userid": userid, "name": name,
@@ -57,34 +61,54 @@ async def employee_projection(userid):
     }
 
 
-async def _upsert_projection(db, employee):
-    # upsert_employee owns its connection/commit; use this connection so receipt and
-    # employee changes cannot commit separately. Balances and quotas are not issued here.
-    now = datetime.now().isoformat()
-    values = {**employee, "synced_at": now, "updated_at": now}
-    columns = (
-        "userid", "name", "dept_id", "dept_name", "job_title", "is_hourly", "is_six_day", "is_me",
-        "category", "default_quota", "is_disabled", "disabled_reason", "hired_date",
-        "synced_at", "updated_at", "dept_ids_json", "dept_names_json",
-    )
-    updated = [column for column in columns if column not in {"userid", "is_disabled", "disabled_reason", "hired_date"}]
-    assignments = [f"{column}=excluded.{column}" for column in updated]
-    assignments.extend([
-        "is_disabled=CASE WHEN excluded.is_disabled=1 THEN 1 WHEN employees.disabled_reason='sync_absent' THEN 0 ELSE employees.is_disabled END",
-        "disabled_reason=CASE WHEN excluded.is_disabled=1 THEN excluded.disabled_reason WHEN employees.disabled_reason='sync_absent' THEN '' ELSE COALESCE(employees.disabled_reason,'') END",
-        "hired_date=CASE WHEN excluded.hired_date!='' THEN excluded.hired_date ELSE COALESCE(employees.hired_date,'') END",
-    ])
-    await db.execute(
-        f"INSERT INTO employees ({','.join(columns)}) VALUES ({','.join('?' for _ in columns)}) "
-        f"ON CONFLICT(userid) DO UPDATE SET {','.join(assignments)}",
-        tuple(values[column] for column in columns),
-    )
+def _departure_retry(event_key, reason):
+    LOG.warning('contact_departure_retry event_key=%s reason=%s', event_key, reason)
+    return ValueError("contact_departure_unavailable")
+
+
+async def _departure_status(event, event_key):
+    try:
+        # Gateway HMAC credentials scope the tenant; the receiver already checks corp_id.
+        async with httpx.AsyncClient(timeout=15, follow_redirects=False, trust_env=False) as http:
+            user = await gateway_client.user(http, event["userid"])
+        gateway_client._validate_user(user)
+        if user["userid"] != event["userid"] or user.get("corp_id", event["corp_id"]) != event["corp_id"]:
+            raise _departure_retry(event_key, "identity_mismatch")
+        deleted = user["deleted_at"]
+        if deleted is not None:
+            if not isinstance(deleted, str) or not deleted:
+                raise _departure_retry(event_key, "invalid_state")
+            datetime.fromisoformat(deleted.replace("Z", "+00:00"))
+        if user["status"] == "active" and deleted is None:
+            return "active"
+        if user["status"] == "resigned":
+            return "resigned"
+        raise _departure_retry(event_key, "conflicting_state")
+    except (ValueError, httpx.HTTPError, TypeError, KeyError) as exc:
+        # Never log exception text: upstream errors may contain response bodies/headers.
+        if exc.args == ("contact_departure_unavailable",):
+            raise
+        reason = {
+            "gateway_http_404": "not_found",
+            "gateway_contact_mismatch": "identity_mismatch",
+            "gateway_bad_contact": "invalid_response",
+            "gateway_transport_error": "transport_error",
+        }.get(exc.args[0] if exc.args and isinstance(exc.args[0], str) else "", "gateway_unavailable")
+        raise _departure_retry(event_key, reason) from None
+
+
+async def _employee_snapshot(db, userid):
+    async with db.execute("SELECT rowid,* FROM employees WHERE userid=?", (userid,)) as cursor:
+        return await cursor.fetchone()
 
 
 async def apply_contact_event(event):
     content = json.dumps(event, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     digest = hashlib.sha256(content.encode()).hexdigest()
     key = (event["corp_id"], event["event_id"], event["userid"])
+    event_key = hashlib.sha256(json.dumps(key).encode()).hexdigest()[:16]
+    departure = event["event_type"] == "user_leave_org"
+    removed = None
     async with aiosqlite.connect(database.DB_PATH) as db:
         await db.execute("PRAGMA busy_timeout=5000")
         await db.execute("""
@@ -95,6 +119,7 @@ async def apply_contact_event(event):
                 payload_sha256 TEXT NOT NULL,
                 event_type TEXT NOT NULL,
                 applied_at TEXT NOT NULL,
+                removed_counts TEXT,
                 PRIMARY KEY (corp_id, event_id, userid)
             )
         """)
@@ -113,25 +138,36 @@ async def apply_contact_event(event):
 
         if await duplicate():
             return {"accepted": True, "duplicate": True}
-        # Do not hold a SQLite write lock during a contact service request.
+        # All gateway calls finish before BEGIN IMMEDIATE, including departures.
         employee = None
-        if event["event_type"] != "user_leave_org":
+        if departure:
+            before = await _employee_snapshot(db, event["userid"])
+            sampled_at = time.monotonic()
+            status = await _departure_status(event, event_key)
+        else:
             employee = await employee_projection(event["userid"])
         await db.execute("BEGIN IMMEDIATE")
         try:
             if await duplicate():
                 await db.rollback()
                 return {"accepted": True, "duplicate": True}
-            if event["event_type"] == "user_leave_org":
-                # Future reservations and requests deliberately survive departure.
-                removed = {}
-                for table in ("leave_balances", "balance_transactions", "quota_logs", "balance_snapshots", "employees"):
-                    cursor = await db.execute(f"DELETE FROM {table} WHERE userid=?", (event["userid"],))
-                    removed[table] = cursor.rowcount
-                LOG.warning(
-                    'contact_user_leave_org_deleted userid=%s event_id=%s removed=%s',
-                    event["userid"], event["event_id"],
-                    ','.join('%s:%s' % item for item in removed.items()))
+            if departure:
+                if status == "resigned":
+                    fresh = await _employee_snapshot(db, event["userid"])
+                    if fresh != before:
+                        raise _departure_retry(event_key, "local_employee_changed")
+                    if time.monotonic() - sampled_at > _DEPARTURE_SAMPLE_MAX_AGE:
+                        raise _departure_retry(event_key, "stale_sample")
+                    # An old receipt table must not allow an unaudited deletion.
+                    async with db.execute("PRAGMA table_info(contact_event_receipts)") as cursor:
+                        columns = await cursor.fetchall()
+                    if not any(column[1] == "removed_counts" for column in columns):
+                        raise _departure_retry(event_key, "receipt_audit_unavailable")
+                    # Future reservations and requests deliberately survive departure.
+                    removed = {}
+                    for table in ("leave_balances", "balance_transactions", "quota_logs", "balance_snapshots", "employees"):
+                        cursor = await db.execute(f"DELETE FROM {table} WHERE userid=?", (event["userid"],))
+                        removed[table] = cursor.rowcount
             elif employee is None:
                 # Out-of-scope is normal: never delete or disable on scope exclusion.
                 # Preserve an existing manual disable reason for a later return to scope.
@@ -142,13 +178,36 @@ async def apply_contact_event(event):
                     (datetime.now().isoformat(), event["userid"]),
                 )
             else:
-                await _upsert_projection(db, employee)
-            await db.execute(
-                "INSERT INTO contact_event_receipts (corp_id,event_id,userid,payload_sha256,event_type,applied_at) VALUES (?,?,?,?,?,?)",
-                (*key, digest, event["event_type"], datetime.now().isoformat()),
-            )
+                from leaveadmin import dingtalk_ops as sync
+                is_new = await sync._upsert_contact_projection(db, employee)
+                if is_new:
+                    await sync.init_employee_balance(
+                        event["userid"], employee["category"], employee["default_quota"], db=db,
+                    )
+            receipt = (*key, digest, event["event_type"], datetime.now().isoformat())
+            if removed is None:
+                await db.execute(
+                    "INSERT INTO contact_event_receipts "
+                    "(corp_id,event_id,userid,payload_sha256,event_type,applied_at) VALUES (?,?,?,?,?,?)",
+                    receipt,
+                )
+            else:
+                await db.execute(
+                    "INSERT INTO contact_event_receipts "
+                    "(corp_id,event_id,userid,payload_sha256,event_type,applied_at,removed_counts) VALUES (?,?,?,?,?,?,?)",
+                    (*receipt, json.dumps(removed, separators=(",", ":"))),
+                )
             await db.commit()
         except Exception:
             await db.rollback()
             raise
+        # Only a successful commit may produce a terminal outcome log.
+        if departure:
+            if removed is not None:
+                LOG.warning(
+                    'contact_user_leave_org_deleted event_key=%s committed=true removed=%s',
+                    event_key, ','.join('%s:%s' % item for item in removed.items()),
+                )
+            else:
+                LOG.warning('contact_user_leave_org_stale_not_deleted event_key=%s committed=true', event_key)
     return {"accepted": True, "duplicate": False}

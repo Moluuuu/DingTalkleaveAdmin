@@ -77,9 +77,14 @@ def test_init_employee_on_or_after_10th_gets_zero(monkeypatch, tmp_path):
         assert days == 0.0
 
         async with db.aiosqlite.connect(db_path) as conn:
-            cursor = await conn.execute("SELECT balance FROM leave_balances WHERE userid='u003' AND period='2026-06'")
-            row = await cursor.fetchone()
-            assert row is None  # 0天不建行
+            # init_db() builds the legacy schema; its public-only balance table has no kind column.
+            kind_sql, kind_params = await db._leave_balance_kind_clause(conn, "public")
+            cursor = await conn.execute(
+                "SELECT balance FROM leave_balances WHERE userid=? AND period=?" + kind_sql,
+                ("u003", "2026-06", *kind_params),
+            )
+            # 生产只读复核（188 人）：2026-08 起样本有零额度行，2026-07 及以前无行。
+            assert await cursor.fetchall() == [(0.0,)]
 
     asyncio.run(scenario())
 
@@ -167,7 +172,7 @@ def test_upsert_employee_stores_hired_date(monkeypatch, tmp_path):
 
         await db.upsert_employee(emp)
         async with db.aiosqlite.connect(db_path) as conn:
-            db.aiosqlite.Row = lambda cursor, row: dict(zip([d[0] for d in cursor.description], row))
+            monkeypatch.setattr(db.aiosqlite, "Row", lambda cursor, row: dict(zip([d[0] for d in cursor.description], row)))
             cursor = await conn.execute("SELECT hired_date FROM employees WHERE userid='u001'")
             row = await cursor.fetchone()
             assert row[0] == "2026-06-03"

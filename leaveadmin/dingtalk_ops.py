@@ -14,7 +14,7 @@ from leaveadmin.env import load_dotenv, project_root
 from datetime import datetime, timedelta, timezone
 from leaveadmin import gateway_client
 from leaveadmin.database import (
-    upsert_employee, get_all_employees, update_employee_balance, set_leave_balance_abs, get_leave_balance,
+    get_all_employees, update_employee_balance, set_leave_balance_abs, get_leave_balance,
     get_employee_by_userid, add_quota_log, update_quota_log_status,
     add_cron_run, update_cron_run, get_rule_days,
     create_balance_snapshot, get_snapshot_detail, rollback_snapshot, set_department_disabled,
@@ -22,10 +22,10 @@ from leaveadmin.database import (
     parse_leave_start_date, sum_future_reservations, create_future_reservation,
     get_future_reservation_by_ref, cancel_future_reservation,
     list_pending_future_reservations, apply_future_reservation, mark_future_reservation_failed,
-    update_employee_hired_date, _add_month, _current_period, needs_hourly_initialization,
+    _add_month, _current_period,
     prepare_hourly_monthly_resets, apply_hourly_monthly_reset, mark_hourly_monthly_reset_failed,
     _special_month_index, _is_special_leave_window, _insert_transaction, _sync_current_balance,
-    _leave_balance_kind_clause, _leave_balance_insert_parts,
+    _leave_balance_kind_clause, _leave_balance_insert_parts, _quota_rules_kind_clause, _employee_dict,
     DB_PATH,
 )
 
@@ -210,9 +210,81 @@ async def fetch_user_detail(token: str, userid: str):
     return _normalize_hired_date(result.get("hired_date")) or None
 
 
-async def init_employee_balance(userid: str, category: str, default_quota: float, hired_date: str = None, name: str = ""):
-    """初始化新员工当月额度；特殊期入职按剩余月份折算，其余沿用入职日规则。"""
-    period = _current_period_sync()
+async def _contact_employee(db, userid):
+    cursor = await db.execute("SELECT * FROM employees WHERE userid=?", (userid,))
+    row = await cursor.fetchone()
+    if row is None:
+        return None
+    return _employee_dict(dict(zip((column[0] for column in cursor.description), row)))
+
+
+async def _upsert_contact_projection(db, employee):
+    """通讯录两入口共用调用方事务；保留人工禁用与缺席恢复语义。"""
+    cursor = await db.execute("SELECT 1 FROM employees WHERE userid=?", (employee["userid"],))
+    is_new = await cursor.fetchone() is None
+    now = datetime.now().isoformat()
+    values = {
+        **employee, "synced_at": now, "updated_at": now,
+        "dept_ids_json": employee.get("dept_ids_json", json.dumps(employee.get("dept_ids", []))),
+        "dept_names_json": employee.get("dept_names_json", json.dumps(employee.get("dept_names", []), ensure_ascii=False)),
+    }
+    columns = (
+        "userid", "name", "dept_id", "dept_name", "job_title", "is_hourly", "is_six_day", "is_me",
+        "category", "default_quota", "is_disabled", "disabled_reason", "hired_date",
+        "synced_at", "updated_at", "dept_ids_json", "dept_names_json",
+    )
+    updated = [column for column in columns if column not in {"userid", "is_disabled", "disabled_reason", "hired_date"}]
+    assignments = [f"{column}=excluded.{column}" for column in updated]
+    assignments.extend([
+        "is_disabled=CASE WHEN excluded.is_disabled=1 THEN 1 WHEN employees.disabled_reason='sync_absent' THEN 0 ELSE employees.is_disabled END",
+        "disabled_reason=CASE WHEN excluded.is_disabled=1 THEN excluded.disabled_reason WHEN employees.disabled_reason='sync_absent' THEN '' ELSE COALESCE(employees.disabled_reason,'') END",
+        "hired_date=CASE WHEN excluded.hired_date!='' THEN excluded.hired_date ELSE COALESCE(employees.hired_date,'') END",
+    ])
+    await db.execute(
+        f"INSERT INTO employees ({','.join(columns)}) VALUES ({','.join('?' for _ in columns)}) "
+        f"ON CONFLICT(userid) DO UPDATE SET {','.join(assignments)}",
+        tuple(values[column] for column in columns),
+    )
+    return is_new
+
+
+async def _public_balance_exists(db, userid, period):
+    kind_sql, kind_params = await _leave_balance_kind_clause(db)
+    cursor = await db.execute(
+        "SELECT 1 FROM leave_balances WHERE userid=? AND period=?" + kind_sql,
+        (userid, period) + kind_params,
+    )
+    return await cursor.fetchone() is not None
+
+
+async def _contact_rule_days(db, month_type, category):
+    kind_sql, kind_params = await _quota_rules_kind_clause(db)
+    cursor = await db.execute(
+        "SELECT days FROM quota_rules WHERE month_type=? AND category=?" + kind_sql,
+        (month_type, category) + kind_params,
+    )
+    row = await cursor.fetchone()
+    return row[0] if row else 0
+
+
+async def init_employee_balance(userid: str, category: str, default_quota: float, hired_date: str = None, name: str = "", *, db=None, period=None):
+    """初始化当月额度；传入连接时仅补缺行，余额和镜像随调用方原子提交。"""
+    period = period or _current_period_sync()
+    if db is not None:
+        emp = await _contact_employee(db, userid)
+        if not emp or emp["is_disabled"] or BIANWAI_DEPT in _dept_names(emp):
+            return None
+        if await _public_balance_exists(db, userid, period):
+            return None
+        hired_date = _normalize_hired_date(emp.get("hired_date"))
+        if not hired_date:
+            return None
+        category, name = emp["category"], emp["name"]
+        default_quota = await _contact_rule_days(db, _target_month_type(period), category)
+        if category == "hourly" and not is_cron_adjust_excluded(emp):
+            default_quota = 5
+    else:
+        emp = await get_employee_by_userid(userid)
     hired_date = _normalize_hired_date(hired_date)
     hire_dt = None
     if hired_date:
@@ -230,9 +302,11 @@ async def init_employee_balance(userid: str, category: str, default_quota: float
         current_index = _special_month_index(int(period.split("-")[1]), SPECIAL_MONTHS)
         if current_index is not None:
             special_index = max(special_index, current_index)
-    emp = await get_employee_by_userid(userid)
     if special_index is not None and not is_cron_adjust_excluded(emp or {}):
-        normal_days = await get_rule_days("normal", category)
+        if db is None:
+            normal_days = await get_rule_days("normal", category)
+        else:
+            normal_days = await _contact_rule_days(db, "normal", category)
         days = normal_days * (len(SPECIAL_MONTHS) - special_index - 1) + 4
     elif category == "hourly":
         days = default_quota  # 普通月或特殊政策部门沿用原规则
@@ -244,6 +318,20 @@ async def init_employee_balance(userid: str, category: str, default_quota: float
     balance_x100 = round(days * 100, 2)
     nm = name or userid
     now = datetime.now().isoformat()
+    if db is not None:
+        kind_column, kind_value, conflict_target = await _leave_balance_insert_parts(db)
+        cursor = await db.execute(
+            f"INSERT INTO leave_balances (userid, name, balance, period, month_type, updated_at, created_at{kind_column}) "
+            f"VALUES (?,?,?,?,?,?,?{kind_value}) ON CONFLICT({conflict_target}) DO NOTHING",
+            (userid, nm, balance_x100, period, _target_month_type(period), now, now),
+        )
+        if cursor.rowcount != 1:
+            return None
+        await db.execute(
+            "UPDATE employees SET current_balance=?, updated_at=? WHERE userid=?",
+            (round(balance_x100 / 100, 2), now, userid),
+        )
+        return round(balance_x100 / 100, 2)
     async with aiosqlite.connect(DB_PATH) as db:
         kind_column, kind_value, conflict_target = await _leave_balance_insert_parts(db)
         await db.execute(
@@ -310,6 +398,7 @@ async def _pull_active_contacts(upsert: bool = True):
     init_count = 0
     init_zero_count = 0
     init_failures = []
+    write_failed = 0
     six_day_ids = {str(value) for value in SIX_DAY_DEPT_IDS}
 
     for user in contacts:
@@ -338,7 +427,7 @@ async def _pull_active_contacts(upsert: bool = True):
         if is_me:
             category = "me"
         category = USER_CATEGORY_OVERRIDES.get(userid, category)
-        month_type = "special" if datetime.now().month in SPECIAL_MONTHS else "normal"
+        month_type = _target_month_type(_current_period_sync())
         default_quota = await get_rule_days(month_type, category)
         force_disabled = int(BIANWAI_DEPT in dept_names)
         hired_date = _normalize_hired_date(user.get("hired_date"))
@@ -351,33 +440,45 @@ async def _pull_active_contacts(upsert: bool = True):
             "category": category, "default_quota": default_quota,
             "is_disabled": force_disabled, "disabled_reason": "dept:编外" if force_disabled else "",
         }
-        is_new, _ = await upsert_employee(emp)
-        if force_disabled:
-            continue
-        if is_new:
-            new_employee_count += 1
-        should_init = is_new or (category == "hourly" and await needs_hourly_initialization(userid))
-        if not should_init:
-            continue
-
-        init_target_count += 1
+        # Any detail fallback must finish before taking the SQLite write lock.
+        hired_date_unavailable = False
+        if not hired_date and not force_disabled:
+            stored = await get_employee_by_userid(userid)
+            hired_date = _normalize_hired_date((stored or {}).get("hired_date"))
+            if not hired_date and not (stored or {}).get("is_disabled"):
+                try:
+                    hired_date = _normalize_hired_date(await fetch_user_detail(None, userid))
+                except ValueError:
+                    hired_date_unavailable = True
+            emp["hired_date"] = hired_date
         try:
-            if not hired_date:
-                stored = await get_employee_by_userid(userid)
-                hired_date = (stored or {}).get("hired_date") or await fetch_user_detail(None, userid)
-                hired_date = _normalize_hired_date(hired_date)
-            if not hired_date:
-                init_failures.append(f"{name}({userid}): 入职日期缺失或无效，未初始化")
+            async with aiosqlite.connect(DB_PATH) as db:
+                await db.execute("PRAGMA busy_timeout=5000")
+                await db.execute("BEGIN IMMEDIATE")
+                is_new = await _upsert_contact_projection(db, emp)
+                effective = await _contact_employee(db, userid)
+                period = _current_period_sync()
+                eligible = not effective["is_disabled"] and BIANWAI_DEPT not in _dept_names(effective)
+                missing = eligible and not await _public_balance_exists(db, userid, period)
+                initialized_days = None
+                if missing and _normalize_hired_date(effective.get("hired_date")):
+                    initialized_days = await init_employee_balance(userid, category, default_quota, db=db, period=period)
+                await db.commit()
+            if is_new and eligible:
+                new_employee_count += 1
+            if not missing:
                 continue
-            await update_employee_hired_date(userid, hired_date)
-            quota = 5 if category == "hourly" and not is_cron_adjust_excluded(emp) else default_quota
-            initialized_days = await init_employee_balance(userid, category, quota, hired_date, name)
-            if initialized_days > 0:
+            init_target_count += 1
+            if initialized_days is None:
+                reason = "入职日期查询失败" if hired_date_unavailable else "入职日期缺失或无效"
+                init_failures.append(f"{name}({userid}): {reason}，未初始化")
+            elif initialized_days > 0:
                 init_count += 1
             else:
                 init_zero_count += 1
                 init_failures.append(f"{name}({userid}): 实际余额为{initialized_days}天")
         except Exception as exc:
+            write_failed += 1
             init_failures.append(f"{name}({userid}): {type(exc).__name__}")
 
     return {
@@ -386,12 +487,15 @@ async def _pull_active_contacts(upsert: bool = True):
         "new_employees": new_employee_count, "init_targets": init_target_count,
         "init_count": init_count, "init_zero": init_zero_count,
         "init_failed": len(init_failures), "init_failure_details": init_failures[:20],
+        "write_failed": write_failed,
     }
 
 
 async def sync_contacts():
     """同步钉钉通讯录到 SQLite：只增/只更新/恢复出现人员，不再自动屏蔽缺席人员。"""
     result = await _pull_active_contacts(upsert=True)
+    if result["write_failed"]:
+        raise RuntimeError(f"contact_sync_write_failed: {result['write_failed']} employee transaction(s) rolled back")
     bianwai_count = await set_department_disabled([BIANWAI_DEPT], True, "dept:编外")
     print(f"[Sync] 同步完成，共 {result['total']} 人；离职缺席不在本任务处理；编外屏蔽规则覆盖 {bianwai_count} 人")
     return result["total"]
