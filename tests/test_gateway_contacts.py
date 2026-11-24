@@ -5,6 +5,7 @@ import hmac
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 import httpx
 import pytest
@@ -30,6 +31,42 @@ def gateway_http(monkeypatch):
         transport = httpx.MockTransport(checked)
         monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: real_client(transport=transport, **kwargs))
     return install
+
+
+@pytest.mark.parametrize(("failure", "message"), [
+    ("transport", "gateway_transport_error"),
+    ("http", "gateway_http_503"),
+    ("json", "gateway_bad_envelope"),
+])
+def test_gateway_user_failure_logs_redact_userid(gateway_http, caplog, failure, message):
+    from leaveadmin import gateway_client
+
+    userid = "synthetic/user+42@example.test"
+    encoded = quote(userid, safe="")
+    requested_paths = []
+
+    def handler(request):
+        requested_paths.append(request.url.raw_path)
+        if failure == "transport":
+            raise httpx.ReadTimeout(str(request.url), request=request)
+        if failure == "http":
+            return httpx.Response(503)
+        return httpx.Response(200, content=b"not-json")
+
+    gateway_http(handler)
+    caplog.set_level("WARNING", logger=gateway_client.LOG.name)
+
+    async def scenario():
+        async with httpx.AsyncClient() as client:
+            await gateway_client.user(client, userid)
+
+    with pytest.raises(ValueError, match=f"^{message}$"):
+        asyncio.run(scenario())
+
+    assert requested_paths == [("/contacts/users/" + encoded).encode("ascii")]
+    assert "path=/contacts/users/{userid}" in caplog.text
+    assert userid not in caplog.text
+    assert encoded not in caplog.text
 
 
 def contact(userid="u1", **overrides):

@@ -40,18 +40,19 @@ async def _get(http, path, params=None):
     base, client_id, secret = _config()
     url = base + path
     headers = _headers("GET", httpx.URL(url).path, client_id, secret)
+    log_path = "/contacts/users/{userid}" if path.startswith("/contacts/users/") else path
     try:
         response = await http.get(url, params=params, headers=headers)
     except httpx.RequestError as error:
-        LOG.warning('gateway_transport_error path=%s type=%s', path, type(error).__name__)
+        LOG.warning('gateway_transport_error path=%s type=%s', log_path, type(error).__name__)
         raise ValueError("gateway_transport_error") from None
     if response.status_code != 200:
-        LOG.warning('gateway_http_error path=%s status=%s', path, response.status_code)
+        LOG.warning('gateway_http_error path=%s status=%s', log_path, response.status_code)
         raise ValueError("gateway_http_%s" % response.status_code)
     try:
         return response.json()
     except ValueError:
-        LOG.warning('gateway_bad_envelope path=%s status=%s', path, response.status_code)
+        LOG.warning('gateway_bad_envelope path=%s status=%s', log_path, response.status_code)
         raise ValueError("gateway_bad_envelope") from None
 
 
