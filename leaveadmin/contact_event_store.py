@@ -4,6 +4,7 @@ import json
 import logging
 import time
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import aiosqlite
 import httpx
@@ -180,9 +181,21 @@ async def apply_contact_event(event):
             else:
                 from leaveadmin import dingtalk_ops as sync
                 is_new = await sync._upsert_contact_projection(db, employee)
-                if is_new:
+                is_entry = event["event_type"] == "user_add_org"
+                received_at = event.get("foundation_received_at") if is_entry else None
+                if received_at:
+                    # A missing date in the entry event must not fall back to a retained mirror date.
+                    entry_date = event["entry_hired_date"] or datetime.fromisoformat(
+                        received_at.replace("Z", "+00:00")
+                    ).astimezone(ZoneInfo("Asia/Shanghai")).date().isoformat()
+                else:
+                    entry_date = None
+                    if (is_entry or is_new) and not employee["hired_date"]:
+                        LOG.warning("contact_balance_init_skipped event_key=%s reason=missing_entry_date", event_key)
+                if is_new or received_at:
                     await sync.init_employee_balance(
-                        event["userid"], employee["category"], employee["default_quota"], db=db,
+                        event["userid"], employee["category"], employee["default_quota"],
+                        db=db, entry_date=entry_date,
                     )
             receipt = (*key, digest, event["event_type"], datetime.now().isoformat())
             if removed is None:

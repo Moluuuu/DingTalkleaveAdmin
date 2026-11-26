@@ -267,7 +267,7 @@ async def _contact_rule_days(db, month_type, category):
     return row[0] if row else 0
 
 
-async def init_employee_balance(userid: str, category: str, default_quota: float, hired_date: str = None, name: str = "", *, db=None, period=None):
+async def init_employee_balance(userid: str, category: str, default_quota: float, hired_date: str = None, name: str = "", *, db=None, period=None, entry_date=None):
     """初始化当月额度；传入连接时仅补缺行，余额和镜像随调用方原子提交。"""
     period = period or _current_period_sync()
     if db is not None:
@@ -276,7 +276,7 @@ async def init_employee_balance(userid: str, category: str, default_quota: float
             return None
         if await _public_balance_exists(db, userid, period):
             return None
-        hired_date = _normalize_hired_date(emp.get("hired_date"))
+        hired_date = _normalize_hired_date(entry_date if entry_date is not None else emp.get("hired_date"))
         if not hired_date:
             return None
         category, name = emp["category"], emp["name"]
