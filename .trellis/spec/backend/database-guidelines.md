@@ -56,3 +56,13 @@ Questions to answer:
 - `contact_event_store` 只为带 `foundation_received_at` 的可信 `user_add_org` 传入 `entry_date`：优先取本次 `entry_hired_date`，否则取同事件接收时间的 `Asia/Shanghai` 日期，不回写档案。普通变更、定时同步和旧格式通知不得进入骑手入职专属分支。
 - `init_employee_balance(..., db=db, entry_date=...)` 仅对符合原有资格且部门名称集合精确包含 `骑手部` 的员工，在当期 `public` 缺行时插入 `9900`（99 天）；档案是否已存在不影响补缺。已有 `public` 行（包括 0）不覆盖，其他假种和部门不变。
 - 仅成功插入后把 `employees.current_balance` 更新为 99；入职回执、余额和镜像共用事务。不要调用年度重置来实现入职发放。回归测试断言新档、有档缺行、已有零/非零行及重复事件。
+
+## 年假后台年度覆盖导入
+
+1. **范围**：`/annual` 仅管理年假，不走 EI 扣返，不写公休镜像；旧公休还原拒绝整个非公休或混合快照批次。
+2. **接口**：`/api/admin/annual` 下 `GET /people|/logs|/snapshots|/template`、`POST /preview|/commit`、`GET /commit-status`；涉及账本的请求用 `year=YYYY`，服务端固定 `kind=annual`。
+3. **契约**：沿用 LA 管理鉴权；`LEAVEADMIN_ANNUAL_PREVIEW_SECRET` 必须是独立服务端材料。上传为原始 XLSX，余额单位为天、账本为天×100；提交以 `X-Annual-Preview` 绑定原文件与目标年度，跳过未匹配行须明确带 `X-Annual-Continue: true`。
+4. **分流**：仅明确 `annual_preview_expired` / `annual_preview_stale` 才丢弃预览。未知冲突、收据异常或凭证不一致保留原预览和离页保护，使用原凭证只读核对。`not_confirmed` 不代表提交失败。
+5. **账务**：预览不写入；确认事务内覆盖匹配人员，漏列的同年度已有年假余额清零，不给未建账人员新增行。余额、前值和日志原子提交；重复确认不生成新批次。
+6. **验证**：隔离库覆盖未授权、作废、继续、重复/陈旧确认、同年清零、其他年及公休不变、故障回滚；浏览器核对异常分流和离页保护。
+7. **反例**：不要把任意 HTTP 409 当成可重开新批；必须先区分是否可能存在已提交的原批次。

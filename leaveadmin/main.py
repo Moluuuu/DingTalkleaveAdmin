@@ -42,6 +42,7 @@ from leaveadmin.dingtalk_ops import (
 import uuid
 
 from leaveadmin.contact_event_receiver import CONTACT_EVENT_PATH, router as contact_event_router
+from leaveadmin.annual_admin import router as annual_admin_router
 load_dotenv()
 PROJECT_ROOT = project_root()
 # 代码随发布目录切换，运行数据仍由 LEAVEADMIN_HOME 定位。
@@ -58,6 +59,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="公休余额管理后台", version="1.0.0", lifespan=lifespan)
 app.include_router(contact_event_router)
+app.include_router(annual_admin_router)
 
 app.add_middleware(
     CORSMiddleware,
@@ -98,6 +100,12 @@ async def index():
     html_path = Path(__file__).parent / "templates" / "admin.html"
     with open(html_path, "r", encoding="utf-8") as f:
         return f.read()
+
+
+@app.get("/annual", response_class=HTMLResponse)
+async def annual_index():
+    html_path = Path(__file__).parent / "templates" / "annual_admin.html"
+    return html_path.read_text(encoding="utf-8")
 
 
 @app.post("/api/auth")

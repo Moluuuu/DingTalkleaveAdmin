@@ -1,0 +1,507 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>年假余额管理后台</title>
+<style>
+* { box-sizing:border-box; }
+:root { --c-primary:#4f46e5; --c-primary-h:#4338ca; --c-primary-l:#eef2ff; --c-heading:#0f172a; --c-body:#475569; --c-muted:#64748b; --c-border:#e2e8f0; --c-bg:#f8fafc; --c-surface:#fff; --c-danger:#b91c1c; }
+body { margin:0; font:14px/1.5 "PingFang SC","Microsoft YaHei",system-ui,-apple-system,sans-serif; color:var(--c-body); background:var(--c-bg); }
+button, input, select { font:inherit; }
+button { cursor:pointer; }
+button:disabled { opacity:.5; cursor:not-allowed; }
+:focus-visible { outline:3px solid #818cf8; outline-offset:2px; }
+.header { background:var(--c-surface); padding:0 24px; min-height:56px; display:flex; align-items:center; border-bottom:1px solid var(--c-border); box-shadow:0 1px 2px rgb(0 0 0 / .05); }
+.header h1 { margin:0; font-size:16px; font-weight:600; color:var(--c-heading); }
+.container { max-width:1400px; margin:20px auto; padding:0 20px; }
+.toolbar { display:flex; gap:12px; margin-bottom:16px; align-items:end; flex-wrap:wrap; }
+.field { display:flex; flex-direction:column; gap:4px; }
+.field label { font-size:13px; font-weight:500; }
+input { padding:8px 12px; border:1px solid var(--c-border); border-radius:6px; color:var(--c-heading); background:var(--c-surface); }
+#year { width:110px; }
+button { border:1px solid var(--c-border); border-radius:6px; padding:8px 14px; background:var(--c-surface); color:var(--c-heading); }
+button:hover:not(:disabled) { background:var(--c-bg); }
+.btn-primary { border-color:var(--c-primary); background:var(--c-primary); color:#fff; }
+.btn-primary:hover:not(:disabled) { background:var(--c-primary-h); }
+.tabs { display:flex; gap:2px; padding-left:4px; }
+.tab { padding:10px 20px; border:0; border-bottom:2px solid transparent; border-radius:0; background:transparent; color:var(--c-muted); }
+.tab[aria-selected="true"] { color:var(--c-primary); border-bottom-color:var(--c-primary); font-weight:600; }
+.panel { padding:20px; background:var(--c-surface); border:1px solid var(--c-border); border-top:0; border-radius:0 0 10px 10px; box-shadow:0 1px 2px rgb(0 0 0 / .05); }
+.hint { margin:0 0 14px; color:var(--c-muted); }
+.status { min-height:1.5em; margin:8px 0; white-space:pre-wrap; overflow-wrap:anywhere; }
+.error { color:var(--c-danger); }
+.table-wrap { overflow-x:auto; }
+table { width:100%; border-collapse:collapse; font-size:13px; }
+th, td { padding:10px 12px; text-align:left; border-bottom:1px solid var(--c-border); vertical-align:top; overflow-wrap:anywhere; }
+th { background:var(--c-bg); color:var(--c-heading); font-weight:600; }
+td.num, th.num { text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap; }
+pre { margin:8px 0; font:12px/1.5 ui-monospace,monospace; white-space:pre-wrap; overflow-wrap:anywhere; }
+details summary { cursor:pointer; color:var(--c-primary); }
+dialog { border:0; border-radius:12px; padding:0; color:var(--c-body); box-shadow:0 20px 25px -5px rgb(0 0 0 / .15); }
+dialog::backdrop { background:rgb(15 23 42 / .38); }
+.login { width:min(380px, calc(100% - 32px)); padding:28px; text-align:center; }
+.login h2 { margin:0 0 12px; font-size:17px; color:var(--c-heading); }
+.login input, .login button { width:100%; }
+.login input { text-align:center; }
+.preview { width:min(1000px, calc(100% - 32px)); max-height:85vh; }
+.preview-content { padding:24px; }
+.preview h2, .preview h3 { color:var(--c-heading); }
+.preview h2 { margin:0 0 8px; font-size:18px; }
+.preview h3 { margin:20px 0 8px; font-size:15px; }
+.preview-warning { padding:12px; border:1px solid #fde68a; border-radius:6px; background:#fffbeb; color:#78350f; }
+.preview-actions { position:sticky; bottom:0; display:flex; justify-content:flex-end; gap:8px; flex-wrap:wrap; padding:14px 24px; background:var(--c-surface); border-top:1px solid var(--c-border); }
+.visually-hidden { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; border:0; }
+@media (max-width:600px) { .header { padding:0 16px; } .container { padding:0 12px; } .panel, .preview-content { padding:16px; } .tab { padding:10px 12px; } }
+</style>
+</head>
+<body>
+<header class="header">
+  <h1><label class="visually-hidden" for="leaveKind">假种</label><select id="leaveKind" aria-label="假种" style="font:inherit;color:inherit;border:1px solid #e2e8f0;border-radius:6px;background:#fff;padding:5px 8px" onchange="if(this.value==='/') location.assign('/')"><option value="/">公休</option><option value="/annual" selected>年假</option><option value="" disabled>节假日调休（暂未开放）</option></select> 余额管理后台</h1>
+  <script>window.addEventListener('pageshow', () => { document.getElementById('leaveKind').value = '/annual'; });</script>
+</header>
+<main class="container">
+  <div class="toolbar">
+    <div class="field"><label for="year">年度</label><input id="year" type="text" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="off"></div>
+    <button id="downloadTemplate" type="button">下载导入模板</button>
+    <div class="field"><label for="importFile">年假全量覆盖文件（.xlsx）</label><input id="importFile" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"></div>
+    <button id="previewButton" class="btn-primary" type="button">预览导入</button>
+    <button id="resumeButton" type="button" hidden>继续确认原预览</button>
+  </div>
+  <p class="hint">按 userid 精确匹配。文件中未列出的本年度已建账人员将清零；确认前不会导入。</p>
+  <p id="status" class="status" role="status" aria-live="polite"></p>
+  <pre id="errorDetails" class="error" aria-live="polite" hidden></pre>
+  <nav class="tabs" aria-label="年假管理">
+    <button class="tab" type="button" data-tab="people" aria-selected="true">人员管理</button>
+    <button class="tab" type="button" data-tab="logs" aria-selected="false">操作日志</button>
+    <button class="tab" type="button" data-tab="snapshots" aria-selected="false">备份记录</button>
+  </nav>
+  <section class="panel" aria-label="年假记录">
+    <p id="tableStatus" class="status" role="status" aria-live="polite"></p>
+    <div class="table-wrap"><table><thead id="tableHead"></thead><tbody id="tableBody"></tbody></table></div>
+  </section>
+</main>
+<dialog id="loginDialog" class="login" aria-labelledby="loginTitle">
+  <form id="loginForm">
+    <h2 id="loginTitle">年假余额管理后台</h2>
+    <p class="hint">请输入管理密码</p>
+    <label class="visually-hidden" for="loginPassword">管理密码</label>
+    <input id="loginPassword" type="password" placeholder="密码" autocomplete="current-password" required>
+    <p id="loginError" class="status error" role="alert"></p>
+    <button id="loginButton" class="btn-primary" type="submit">登录</button>
+  </form>
+</dialog>
+<dialog id="previewDialog" class="preview" aria-labelledby="previewTitle" aria-describedby="previewWarning">
+  <div class="preview-content">
+    <h2 id="previewTitle">确认年假全量覆盖</h2>
+    <p id="previewWarning" class="preview-warning"></p>
+    <p id="previewSummary"></p>
+    <div id="previewLists"></div>
+    <p id="commitStatus" class="status error" role="status" aria-live="polite"></p>
+  </div>
+  <div class="preview-actions">
+    <button id="cancelPreview" type="button">本批作废</button>
+    <button id="checkCommit" type="button" hidden>核对提交结果</button>
+    <button id="confirmPreview" class="btn-primary" type="button">确认导入</button>
+  </div>
+</dialog>
+<script>
+'use strict';
+const byId = id => document.getElementById(id);
+const yearInput = byId('year');
+const fileInput = byId('importFile');
+const loginDialog = byId('loginDialog');
+const previewDialog = byId('previewDialog');
+const state = {tab:'people', preview:null, busy:false, ambiguous:false, restorePreview:false, requestId:0};
+
+// Reuse the public admin's existing shared-password session and expiration.
+function getAuthPassword() {
+  const stored = localStorage.getItem('leaveAdminAuth');
+  if (!stored) return '';
+  try {
+    const obj = JSON.parse(stored);
+    if (Date.now() - obj.ts > 30 * 24 * 3600 * 1000) {
+      localStorage.removeItem('leaveAdminAuth');
+      return '';
+    }
+    return obj.pwd || '';
+  } catch (_) { return ''; }
+}
+function showLogin() {
+  if (previewDialog.open) {
+    state.restorePreview = true;
+    previewDialog.close();
+  }
+  if (!loginDialog.open) loginDialog.showModal();
+  byId('loginPassword').value = '';
+  byId('loginError').textContent = '';
+  byId('loginPassword').focus();
+}
+loginDialog.addEventListener('cancel', event => event.preventDefault());
+byId('loginForm').addEventListener('submit', async event => {
+  event.preventDefault();
+  const password = byId('loginPassword').value;
+  if (!password) return;
+  const button = byId('loginButton');
+  button.disabled = true;
+  byId('loginError').textContent = '';
+  try {
+    const response = await fetch('/api/auth', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({password})});
+    const data = await response.json();
+    if (!response.ok || data.code !== 200) throw new Error(data.message || '登录失败');
+    localStorage.setItem('leaveAdminAuth', JSON.stringify({pwd:password, ts:Date.now()}));
+    byId('loginPassword').value = '';
+    loginDialog.close();
+    loadCurrent();
+    if (state.restorePreview && state.preview) {
+      state.restorePreview = false;
+      previewDialog.showModal();
+      byId('cancelPreview').focus();
+    }
+  } catch (error) {
+    byId('loginError').textContent = error.message || '登录失败，请重试';
+  } finally { button.disabled = false; }
+});
+
+function errorFromResponse(response, data) {
+  const detail = data && data.detail;
+  const message = (detail && detail.message) || (data && data.message) || ('请求失败（HTTP ' + response.status + '）');
+  const error = new Error(message);
+  error.status = response.status;
+  error.detail = detail;
+  return error;
+}
+async function readJson(response) {
+  if (response.status === 401) {
+    showLogin();
+    throw errorFromResponse(response, {message:'未授权，请重新登录'});
+  }
+  let data;
+  try { data = await response.json(); }
+  catch (_) {
+    const error = new Error('服务器响应格式无效（HTTP ' + response.status + '）');
+    error.status = response.status;
+    throw error;
+  }
+  if (!response.ok) throw errorFromResponse(response, data);
+  return data;
+}
+function request(path, options) {
+  options = options || {};
+  options.headers = Object.assign({'X-Auth':getAuthPassword()}, options.headers || {});
+  return fetch('/api/admin/annual/' + path, options);
+}
+function selectedYear() {
+  const year = yearInput.value.trim();
+  if (!/^[0-9]{4}$/.test(year) || year === '0000') throw new Error('请输入四位有效年度（0001–9999）');
+  return year;
+}
+function setStatus(message, error) {
+  const node = byId('status');
+  node.textContent = message;
+  node.classList.toggle('error', !!error);
+}
+function showErrorDetails(error) {
+  const node = byId('errorDetails');
+  const detail = error.detail;
+  node.hidden = !(detail && detail.errors);
+  node.textContent = node.hidden ? '' : JSON.stringify({error_count:detail.error_count, errors:detail.errors}, null, 2);
+}
+function setBusy(busy) {
+  state.busy = busy;
+  yearInput.disabled = busy || state.ambiguous;
+  fileInput.disabled = busy || state.ambiguous;
+  byId('downloadTemplate').disabled = busy;
+  byId('previewButton').disabled = busy || state.ambiguous;
+  byId('resumeButton').hidden = !state.ambiguous || !state.preview || previewDialog.open;
+  byId('resumeButton').disabled = busy;
+  byId('cancelPreview').disabled = busy;
+  byId('confirmPreview').disabled = busy;
+  byId('checkCommit').hidden = !state.ambiguous;
+  byId('checkCommit').disabled = busy;
+}
+function formatUnits(value) {
+  if (value === null || value === undefined) return '未建账';
+  if (!Number.isSafeInteger(value)) return '数据异常（' + String(value) + '）';
+  const sign = value < 0 ? '-' : '';
+  const digits = String(Math.abs(value)).padStart(3, '0');
+  return sign + digits.slice(0, -2) + '.' + digits.slice(-2) + ' 天';
+}
+function cell(row, value, className) {
+  const td = document.createElement('td');
+  if (className) td.className = className;
+  td.textContent = value === null || value === undefined ? '—' : String(value);
+  row.appendChild(td);
+  return td;
+}
+function setHead(labels) {
+  const row = document.createElement('tr');
+  labels.forEach(label => {
+    const th = document.createElement('th');
+    th.scope = 'col';
+    th.textContent = label;
+    row.appendChild(th);
+  });
+  byId('tableHead').replaceChildren(row);
+}
+function renderRows(rows) {
+  const body = byId('tableBody');
+  body.replaceChildren();
+  if (state.tab === 'people') {
+    setHead(['姓名', 'userid', '年假余额']);
+    rows.forEach(item => {
+      const row = document.createElement('tr');
+      cell(row, item.name);
+      cell(row, item.userid);
+      cell(row, formatUnits(item.balance_units), 'num');
+      body.appendChild(row);
+    });
+  } else {
+    setHead(['批次', '时间', '操作人', '摘要与详情']);
+    rows.forEach(item => {
+      const row = document.createElement('tr');
+      cell(row, item.batch_id);
+      cell(row, item.created_at);
+      cell(row, item.operator);
+      const td = cell(row, '');
+      const summary = document.createElement('pre');
+      summary.textContent = JSON.stringify(item.summary, null, 2);
+      const details = document.createElement('details');
+      const label = document.createElement('summary');
+      label.textContent = '查看完整详情';
+      const content = document.createElement('pre');
+      content.textContent = JSON.stringify(item, null, 2);
+      details.append(label, content);
+      td.append(summary, details);
+      body.appendChild(row);
+    });
+  }
+  byId('tableStatus').textContent = rows.length ? '共 ' + rows.length + ' 条' : '暂无记录';
+}
+async function loadCurrent() {
+  const requestId = ++state.requestId;
+  byId('tableHead').replaceChildren();
+  byId('tableBody').replaceChildren();
+  byId('tableStatus').textContent = '加载中…';
+  try {
+    const year = selectedYear();
+    const data = await readJson(await request(state.tab + '?year=' + encodeURIComponent(year)));
+    if (!Array.isArray(data.rows)) throw new Error('服务器返回的记录格式无效');
+    if (requestId === state.requestId) renderRows(data.rows);
+  } catch (error) {
+    if (requestId === state.requestId) byId('tableStatus').textContent = error.status === 401 ? '请先登录' : (error.message || '加载失败');
+  }
+}
+document.querySelectorAll('.tab').forEach(button => {
+  button.addEventListener('click', () => {
+    state.tab = button.dataset.tab;
+    document.querySelectorAll('.tab').forEach(item => item.setAttribute('aria-selected', String(item === button)));
+    loadCurrent();
+  });
+});
+yearInput.addEventListener('change', () => { setStatus('', false); showErrorDetails({}); loadCurrent(); });
+fileInput.addEventListener('change', () => { setStatus('', false); showErrorDetails({}); });
+
+byId('downloadTemplate').addEventListener('click', async () => {
+  setBusy(true);
+  try {
+    const response = await request('template');
+    if (!response.ok) { await readJson(response); return; }
+    const url = URL.createObjectURL(await response.blob());
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'annual-template.xlsx';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch (error) {
+    if (error.status !== 401) setStatus(error.message || '模板下载失败', true);
+  } finally { setBusy(false); }
+});
+function validatePreview(plan) {
+  if (!plan || typeof plan.preview_token !== 'string' || !plan.preview_token || !plan.summary || typeof plan.requires_continue !== 'boolean') return false;
+  const lists = ['inserts', 'updates', 'clears', 'unmatched'];
+  if (!lists.every(key => Array.isArray(plan[key]))) return false;
+  const s = plan.summary;
+  return s.insert_count === plan.inserts.length && s.update_count === plan.updates.length &&
+    s.clear_count === plan.clears.length && s.unmatched_count === plan.unmatched.length &&
+    s.matched_count === plan.inserts.length + plan.updates.length &&
+    s.input_count === s.matched_count + s.unmatched_count && plan.requires_continue === (plan.unmatched.length > 0);
+}
+function appendPlanList(container, title, items, unmatched) {
+  const section = document.createElement('section');
+  const heading = document.createElement('h3');
+  heading.textContent = title + '（' + items.length + '）';
+  section.appendChild(heading);
+  if (!items.length) {
+    const empty = document.createElement('p');
+    empty.textContent = '无';
+    section.appendChild(empty);
+  } else {
+    const wrap = document.createElement('div');
+    wrap.className = 'table-wrap';
+    const table = document.createElement('table');
+    const head = document.createElement('thead');
+    const headRow = document.createElement('tr');
+    (unmatched ? ['Excel 行', 'userid'] : ['Excel 行', 'userid', '姓名', '原余额', '导入后余额']).forEach(label => {
+      const th = document.createElement('th');
+      th.scope = 'col';
+      th.textContent = label;
+      headRow.appendChild(th);
+    });
+    head.appendChild(headRow);
+    const body = document.createElement('tbody');
+    items.forEach(item => {
+      const row = document.createElement('tr');
+      cell(row, item.row === null ? '表外' : item.row);
+      cell(row, item.userid);
+      if (!unmatched) {
+        cell(row, item.name);
+        cell(row, formatUnits(item.before_units), 'num');
+        cell(row, formatUnits(item.after_units), 'num');
+      }
+      body.appendChild(row);
+    });
+    table.append(head, body);
+    wrap.appendChild(table);
+    section.appendChild(wrap);
+  }
+  container.appendChild(section);
+}
+function renderPreview() {
+  const plan = state.preview.plan;
+  const s = plan.summary;
+  byId('previewTitle').textContent = '确认 ' + state.preview.year + ' 年年假全量覆盖';
+  byId('previewWarning').textContent = s.matched_count === 0 && s.clear_count > 0
+    ? '警告：文件中没有匹配人员，但确认导入仍会清零下列已建账人员。未匹配行将跳过，请逐项核对。'
+    : '确认后将覆盖匹配人员的额度，并清零下列文件外已建账人员。未匹配行将跳过，请逐项核对。';
+  byId('previewSummary').textContent = '文件 ' + s.input_count + ' 行，匹配 ' + s.matched_count + ' 人，未匹配 ' + s.unmatched_count + ' 行；新增 ' + s.insert_count + ' 人，覆盖 ' + s.update_count + ' 人，清零 ' + s.clear_count + ' 人。';
+  const lists = byId('previewLists');
+  lists.replaceChildren();
+  appendPlanList(lists, '新增', plan.inserts, false);
+  appendPlanList(lists, '覆盖', plan.updates, false);
+  appendPlanList(lists, '表外清零', plan.clears, false);
+  appendPlanList(lists, '未匹配，导入时跳过', plan.unmatched, true);
+  byId('confirmPreview').textContent = plan.requires_continue ? '仍然导入' : '确认导入';
+  byId('cancelPreview').textContent = state.ambiguous ? '关闭，稍后核对' : '本批作废';
+}
+byId('previewButton').addEventListener('click', async () => {
+  showErrorDetails({});
+  try {
+    const year = selectedYear();
+    const file = fileInput.files[0];
+    if (!file) throw new Error('请选择 Excel 文件');
+    setBusy(true);
+    setStatus('正在预览，尚未写入额度…', false);
+    const plan = await readJson(await request('preview?year=' + encodeURIComponent(year), {
+      method:'POST', headers:{'Content-Type':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}, body:file
+    }));
+    if (!validatePreview(plan)) throw new Error('预览结果格式或人数不一致，不能确认导入');
+    state.preview = {year, file, plan};
+    state.ambiguous = false;
+    byId('commitStatus').textContent = '';
+    renderPreview();
+    setStatus('请核对完整名单后选择是否导入。', false);
+    previewDialog.showModal();
+    byId('cancelPreview').focus();
+  } catch (error) {
+    if (error.status !== 401) {
+      setStatus(error.message || '预览失败', true);
+      showErrorDetails(error);
+    }
+  } finally { setBusy(false); }
+});
+function cancelPreview() {
+  if (state.busy) return;
+  previewDialog.close();
+  if (state.ambiguous) {
+    setStatus('提交结果尚未确认。关闭不会撤销可能已经完成的导入；请核对日志或继续确认原预览。', true);
+  } else {
+    state.preview = null;
+    setStatus('本批已作废，未执行导入。', false);
+  }
+  setBusy(false);
+}
+byId('cancelPreview').addEventListener('click', cancelPreview);
+previewDialog.addEventListener('cancel', event => { event.preventDefault(); cancelPreview(); });
+byId('resumeButton').addEventListener('click', () => {
+  if (!state.preview) return;
+  renderPreview();
+  previewDialog.showModal();
+  setBusy(false);
+  byId('cancelPreview').focus();
+});
+byId('confirmPreview').addEventListener('click', async () => {
+  if (!state.preview || state.busy) return;
+  const current = state.preview;
+  const headers = {
+    'Content-Type':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    'X-Annual-Preview':current.plan.preview_token
+  };
+  if (current.plan.requires_continue) headers['X-Annual-Continue'] = 'true';
+  state.committing = true;
+  setBusy(true);
+  byId('commitStatus').textContent = '正在提交…';
+  try {
+    const result = await readJson(await request('commit?year=' + encodeURIComponent(current.year), {method:'POST', headers, body:current.file}));
+    if (!result || typeof result.batch_id !== 'string' || typeof result.duplicate !== 'boolean') {
+      throw new Error('提交响应格式无效，结果尚未确认');
+    }
+    state.ambiguous = false;
+    state.preview = null;
+    previewDialog.close();
+    fileInput.value = '';
+    setStatus((result.duplicate ? '该批次之前已导入：' : '导入成功，批次：') + result.batch_id, false);
+    loadCurrent();
+  } catch (error) {
+    const code = error.detail?.code;
+    const conflict = error.status === 409;
+    if (conflict && (code === 'annual_preview_expired' || code === 'annual_preview_stale')) {
+      state.ambiguous = false;
+      state.preview = null;
+      if (previewDialog.open) previewDialog.close();
+      setStatus((error.message || '预览已失效') + '。请重新预览；已保留原文件。', true);
+    } else if (conflict && code === 'annual_continue_required') {
+      current.plan.requires_continue = true;
+      renderPreview();
+      byId('commitStatus').textContent = '有无法匹配的人员。请核对清零范围后选择「仍然导入」。';
+    } else if (conflict || !error.status || error.status >= 500 || (error.status >= 200 && error.status < 300)) {
+      state.ambiguous = true;
+      renderPreview();
+      byId('commitStatus').textContent = '提交结果尚未确认。请核对原批次或重试同一预览；不要更换文件或年度。';
+    } else if (error.status !== 401) {
+      byId('commitStatus').textContent = error.message || '提交失败，请核对后重试';
+    }
+  } finally { state.committing = false; setBusy(false); }
+});
+byId('checkCommit').addEventListener('click', async () => {
+  if (!state.preview || state.busy || !state.ambiguous) return;
+  const current = state.preview;
+  setBusy(true);
+  try {
+    const result = await readJson(await request('commit-status?year=' + encodeURIComponent(current.year), {
+      headers:{'X-Annual-Preview':current.plan.preview_token}
+    }));
+    if (result.state === 'committed' && typeof result.batch_id === 'string') {
+      state.ambiguous = false;
+      state.preview = null;
+      previewDialog.close();
+      fileInput.value = '';
+      setStatus('已确认导入，批次：' + result.batch_id, false);
+      loadCurrent();
+    } else {
+      byId('commitStatus').textContent = '尚未确认入账，请稍后核对或重试同一预览。';
+    }
+  } catch (error) {
+    byId('commitStatus').textContent = error.message || '核对失败，提交结果仍未知。';
+  } finally { setBusy(false); }
+});
+window.addEventListener('beforeunload', event => {
+  if (state.committing || state.ambiguous) { event.preventDefault(); event.returnValue = ''; }
+});
+yearInput.value = String(new Date().getFullYear());
+if (getAuthPassword()) loadCurrent(); else showLogin();
+</script>
+</body>
+</html>

@@ -481,21 +481,27 @@ async def create_balance_snapshot(batch_id: str, snapshot_type: str = "pre_opera
             raise
 
 
+async def _snapshot_has_kind(db):
+    cursor = await db.execute("PRAGMA table_info(balance_snapshots)")
+    return any(row[1] == "kind" for row in await cursor.fetchall())
+
+
 async def cleanup_expired_snapshots():
     """清理已过期的快照(12小时前),返回清理条数
     expires_at为NULL的旧数据按创建时间+12小时兜底处理
     """
     async with aiosqlite.connect(DB_PATH) as db:
+        scope = " AND kind='public'" if await _snapshot_has_kind(db) else ""
         now = datetime.now().isoformat()
         # 清理有expires_at且已过期的
         cursor = await db.execute(
-            "DELETE FROM balance_snapshots WHERE expires_at IS NOT NULL AND expires_at < ?",
+            f"DELETE FROM balance_snapshots WHERE expires_at IS NOT NULL AND expires_at < ?{scope}",
             (now,)
         )
         # 清理expires_at为NULL但创建已超12小时的旧数据兜底
         cutoff = (datetime.now() - timedelta(hours=12)).isoformat()
         cursor2 = await db.execute(
-            "DELETE FROM balance_snapshots WHERE expires_at IS NULL AND created_at < ?",
+            f"DELETE FROM balance_snapshots WHERE expires_at IS NULL AND created_at < ?{scope}",
             (cutoff,)
         )
         await db.commit()
@@ -506,11 +512,12 @@ async def get_snapshots(limit: int = 20):
     """查询快照批次列表(按batch_id聚合)"""
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
-        cursor = await db.execute("""
+        where = "WHERE kind='public'" if await _snapshot_has_kind(db) else ""
+        cursor = await db.execute(f"""
             SELECT batch_id, snapshot_type, COUNT(*) as cnt,
                    MIN(created_at) as created_at, MIN(expires_at) as expires_at,
                    MIN(period) as period, MIN(version) as version
-            FROM balance_snapshots GROUP BY batch_id ORDER BY MIN(created_at) DESC LIMIT ?
+            FROM balance_snapshots {where} GROUP BY batch_id ORDER BY MIN(created_at) DESC LIMIT ?
         """, (limit,))
         rows = await cursor.fetchall()
         result = []
@@ -566,13 +573,14 @@ async def rollback_snapshot(batch_id: str, operator: str = "rollback"):
             # 1. 事务内读取快照行
             cursor = await db.execute(
                 """
-                SELECT id, batch_id, userid, name, balance, balance_x100,
-                       has_record, period, version, snapshot_type, created_at, expires_at
+                SELECT *
                 FROM balance_snapshots WHERE batch_id=? ORDER BY id
                 """,
                 (batch_id,)
             )
             rows = [dict(r) for r in await cursor.fetchall()]
+            if any(row.get("kind", "public") != "public" for row in rows):
+                return await _fail("该批次包含非公休快照，不能还原", len(rows))
 
             # 批次存在性校验
             if not rows:
@@ -811,10 +819,11 @@ async def get_snapshot_detail(batch_id: str):
     """查看某次快照的明细"""
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
+        scope = " AND kind='public'" if await _snapshot_has_kind(db) else ""
         cursor = await db.execute(
-            """
+            f"""
             SELECT userid, name, balance, balance_x100, has_record, period, version, created_at, expires_at
-            FROM balance_snapshots WHERE batch_id=? ORDER BY name
+            FROM balance_snapshots WHERE batch_id=?{scope} ORDER BY name
             """,
             (batch_id,)
         )
@@ -1205,7 +1214,9 @@ async def update_quota_log_status(log_id: int, status: str, error_msg: str = "")
 async def get_quota_logs(limit: int = 50):
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
-        cursor = await db.execute("SELECT * FROM quota_logs ORDER BY id DESC LIMIT ?", (limit,))
+        columns = await (await db.execute("PRAGMA table_info(quota_logs)")).fetchall()
+        where = "WHERE kind='public' " if any(row['name'] == 'kind' for row in columns) else ""
+        cursor = await db.execute(f"SELECT * FROM quota_logs {where}ORDER BY id DESC LIMIT ?", (limit,))
         rows = await cursor.fetchall()
         return [dict(r) for r in rows]
 

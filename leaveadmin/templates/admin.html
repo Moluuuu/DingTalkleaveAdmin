@@ -214,7 +214,8 @@ input, select { font-family:inherit; }
 </div>
 
 <div class="header">
-  <h1>公休余额管理后台</h1>
+  <h1><select id="leaveKind" aria-label="假种" style="font:inherit;color:inherit;border:1px solid #e2e8f0;border-radius:6px;background:#fff;padding:5px 8px" onchange="if(this.value==='/annual') location.assign('/annual')"><option value="/" selected>公休</option><option value="/annual">年假</option><option value="" disabled>节假日调休（暂未开放）</option></select> 余额管理后台</h1>
+  <script>window.addEventListener('pageshow', () => { document.getElementById('leaveKind').value = '/'; });</script>
   <div class="header-actions">
     <button class="btn-default" onclick="syncContacts()">同步通讯录</button>
     <button class="btn-default" onclick="refreshBalances()">刷新余额</button>
@@ -229,7 +230,6 @@ input, select { font-family:inherit; }
     <div class="tab active" onclick="switchTab('employees')">人员管理</div>
     <div class="tab" onclick="switchTab('logs')">操作日志</div>
     <div class="tab" onclick="switchTab('snapshots')">备份记录</div>
-    <div class="tab" id="departedTab" style="display:none" onclick="switchTab('departed')">离职候选</div>
     <div class="tab" onclick="switchTab('cron')">定时任务</div>
     <div class="tab" onclick="switchTab('rules')">额度规则</div>
   </div>
