@@ -302,7 +302,10 @@ async def init_employee_balance(userid: str, category: str, default_quota: float
         current_index = _special_month_index(int(period.split("-")[1]), SPECIAL_MONTHS)
         if current_index is not None:
             special_index = max(special_index, current_index)
-    if special_index is not None and not is_cron_adjust_excluded(emp or {}):
+    # Only the trusted entry notification supplies entry_date on this transaction path.
+    if db is not None and entry_date is not None and "骑手部" in _dept_names(emp):
+        days = 99
+    elif special_index is not None and not is_cron_adjust_excluded(emp or {}):
         if db is None:
             normal_days = await get_rule_days("normal", category)
         else:

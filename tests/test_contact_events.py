@@ -352,14 +352,20 @@ def test_new_event_strict_initialization_rules(runtime, monkeypatch, event_type,
     assert mirror == (expected or 0)
 
 
-@pytest.mark.parametrize("existing, balance, hired, expected", [
-    (False, None, "", 0),
-    (True, None, "", 0),
-    (True, None, "2026-06-09", 200),
-    (True, 0, "2026-06-09", 0),
-    (True, 700, "", 700),
+@pytest.mark.parametrize("existing, balance, hired, dept, expected", [
+    (False, None, "", "Team", 0),
+    (True, None, "", "Team", 0),
+    (True, None, "2026-06-09", "Team", 200),
+    (True, 0, "2026-06-09", "Team", 0),
+    (True, 700, "", "Team", 700),
+    (False, None, "2026-06-09", "骑手部", 9900),
+    (True, None, "", "骑手部", 9900),
+    (True, 0, "2026-06-09", "骑手部", 0),
+    (True, 700, "", "骑手部", 700),
+    (False, None, "2026-06-09", "国网超市部", 200),
+    (False, None, "", "编外", None),
 ])
-def test_entry_received_date_initializes_only_missing_public(runtime, monkeypatch, existing, balance, hired, expected):
+def test_entry_received_date_initializes_only_missing_public(runtime, monkeypatch, existing, balance, hired, dept, expected):
     if existing:
         with sqlite3.connect(database.DB_PATH) as db:
             db.execute("INSERT INTO employees(userid,hired_date,current_balance) VALUES(?,?,?)",
@@ -369,16 +375,17 @@ def test_entry_received_date_initializes_only_missing_public(runtime, monkeypatc
     if has_kind():
         insert_balance(9200, "annual")
     mirror_hired = hired or ("2025-10-01" if existing else "")
-    monkeypatch.setattr(store, "employee_projection", AsyncMock(return_value=projection(hired_date=mirror_hired)))
+    mock_employee = projection(hired_date=mirror_hired, dept_names_json=json.dumps(["Team", dept]))
+    monkeypatch.setattr(store, "employee_projection", AsyncMock(return_value=mock_employee))
     payload = {**EVENT, "event_type": "user_add_org", "occurred_at": "2026-06-09T15:00:00Z",
                "foundation_received_at": "2026-06-09T16:00:00Z", "entry_hired_date": hired or None}
     assert post(runtime, payload).json() == {"accepted": True, "duplicate": False}
     assert post(runtime, payload).json() == {"accepted": True, "duplicate": True}
     assert post(runtime, {**payload, "foundation_received_at": "2026-06-09T15:59:59Z"}).status_code == 409
-    assert public_rows() == [("2026-06", expected)]
+    assert public_rows() == ([] if expected is None else [("2026-06", expected)])
     with sqlite3.connect(database.DB_PATH) as db:
         assert db.execute("SELECT current_balance,hired_date FROM employees").fetchone() == (
-            expected / 100, hired or ("2025-10-01" if existing else ""),
+            (expected or 0) / 100, hired or ("2025-10-01" if existing else ""),
         )
         if has_kind():
             assert db.execute("SELECT balance FROM leave_balances WHERE kind='annual'").fetchone() == (9200,)
@@ -395,7 +402,7 @@ def test_entry_received_date_rejects_naive_and_modify(runtime):
 def test_legacy_entry_missing_date_keeps_digest_and_reports_no_initialization(runtime, monkeypatch, caplog, existing):
     import hashlib
 
-    monkeypatch.setattr(store, "employee_projection", AsyncMock(return_value=projection(hired_date="")))
+    monkeypatch.setattr(store, "employee_projection", AsyncMock(return_value=projection(hired_date="", dept_name="骑手部", dept_names_json='["骑手部"]')))
     if existing:
         with sqlite3.connect(database.DB_PATH) as db:
             db.execute("INSERT INTO employees(userid) VALUES(?)", ("test-user",))
@@ -418,7 +425,7 @@ def test_existing_employee_event_never_repairs_or_replaces_quota(runtime, monkey
     if balance is not None:
         insert_balance(balance)
     before = rows("leave_balances")
-    monkeypatch.setattr(store, "employee_projection", AsyncMock(return_value=projection()))
+    monkeypatch.setattr(store, "employee_projection", AsyncMock(return_value=projection(dept_name="骑手部", dept_names_json='["骑手部"]')))
     assert post(runtime, {**EVENT, "event_type": "user_modify_org"}).status_code == 200
     assert rows("leave_balances") == before
     with sqlite3.connect(database.DB_PATH) as db:
@@ -427,14 +434,16 @@ def test_existing_employee_event_never_repairs_or_replaces_quota(runtime, monkey
 
 @pytest.mark.parametrize("failure", ["receipt", "mirror"])
 def test_new_projection_quota_and_receipt_roll_back_together(runtime, monkeypatch, failure):
-    monkeypatch.setattr(store, "employee_projection", AsyncMock(return_value=projection()))
+    monkeypatch.setattr(store, "employee_projection", AsyncMock(return_value=projection(dept_name="骑手部", dept_names_json='["骑手部"]')))
     with sqlite3.connect(database.DB_PATH) as db:
         if failure == "receipt":
             db.execute("CREATE TABLE contact_event_receipts(corp_id TEXT,event_id TEXT,userid TEXT,payload_sha256 TEXT,event_type TEXT,applied_at TEXT,PRIMARY KEY(corp_id,event_id,userid))")
             db.execute("CREATE TRIGGER reject_write BEFORE INSERT ON contact_event_receipts BEGIN SELECT RAISE(ABORT,'isolated failure'); END")
         else:
             db.execute("CREATE TRIGGER reject_write BEFORE UPDATE OF current_balance ON employees BEGIN SELECT RAISE(ABORT,'isolated failure'); END")
-    assert post(runtime, {**EVENT, "event_type": "user_add_org"}).status_code == 503
+    payload = {**EVENT, "event_type": "user_add_org",
+               "foundation_received_at": "2026-06-09T16:00:00Z", "entry_hired_date": None}
+    assert post(runtime, payload).status_code == 503
     assert rows("employees") == rows("leave_balances") == rows("contact_event_receipts") == []
 
 
