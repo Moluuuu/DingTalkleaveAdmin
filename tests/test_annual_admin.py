@@ -84,10 +84,13 @@ def test_routes_auth_and_template(admin):
     public = client.get("/")
     annual = client.get("/annual")
     assert (public.status_code, annual.status_code) == (200, 200)
-    assert '<option value="/" selected>公休</option>' in public.text
-    assert '<option value="/annual" selected>年假</option>' in annual.text
+    assert '<h1><button type="button" aria-expanded="false" aria-controls="leaveLinks">公休余额管理' in public.text
+    assert '<h1><button type="button" aria-expanded="false" aria-controls="leaveLinks">年假余额管理' in annual.text
+    assert '<a href="/annual">年假余额管理</a>' in public.text
+    assert '<a href="/">公休余额管理</a>' in annual.text
+    assert 'id="leaveKind"' not in public.text and 'id="leaveKind"' not in annual.text
     assert 'id="departedTab"' not in public.text
-    assert "节假日调休（暂未开放）" in public.text and "节假日调休（暂未开放）" in annual.text
+    assert all("节假日调休管理（暂未开放）" in page.text for page in (public, annual))
     for label in ("人员管理", "操作日志", "备份记录"):
         assert label in annual.text
     for label in ("离职候选", "额度规则", "定时任务"):
@@ -99,11 +102,22 @@ def test_routes_auth_and_template(admin):
         assert client.post(f"{PREFIX}/{route}", params=YEAR, content=payload).status_code in (401, 403)
     template = client.get(PREFIX + "/template", headers=AUTH)
     assert template.status_code == 200
-    sheet = load_workbook(io.BytesIO(template.content), read_only=True)
+    book = load_workbook(io.BytesIO(template.content))
     try:
-        assert next(sheet.active.values)[:2] == ("userid", "余额(天)")
+        sheet = book.active
+        assert len(book.worksheets) == 1
+        assert list(sheet.values) == [("userid", "余额(天)")]
+        assert sheet.freeze_panes == "A2"
+        assert sheet["A1"].font.bold
+        assert sheet["A1"].comment and sheet["B1"].comment
+        assert sheet.column_dimensions["A"].number_format == "@"
+        sheet.append(("001", 1.25))
+        filled = io.BytesIO()
+        book.save(filled)
     finally:
-        sheet.close()
+        book.close()
+    plan = preview(client, filled.getvalue())
+    assert [(row["userid"], row["after_units"]) for row in plan["inserts"]] == [("001", 125)]
 
 
 def test_preview_cancel_continue_retry_and_isolation(admin):

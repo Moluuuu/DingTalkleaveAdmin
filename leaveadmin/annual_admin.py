@@ -27,6 +27,8 @@ import aiosqlite
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response
 from openpyxl import Workbook, load_workbook
+from openpyxl.comments import Comment
+from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils.exceptions import InvalidFileException
 from starlette.concurrency import run_in_threadpool
 
@@ -367,12 +369,25 @@ def _template() -> bytes:
         sheet = workbook.active
         sheet.title = "年假额度"
         sheet.append(["userid", "余额(天)"])
-        sheet.column_dimensions["A"].width = 28
+        sheet.column_dimensions["A"].width = 32
         sheet.column_dimensions["A"].number_format = "@"
-        sheet.column_dimensions["B"].width = 16
-        sheet["A2"].number_format = "@"
-        sheet["B2"].number_format = "0.00"
+        sheet.column_dimensions["B"].width = 20
+        sheet.column_dimensions["B"].number_format = "0.00"
+        sheet.row_dimensions[1].height = 26
+        for cell in sheet[1]:
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = PatternFill("solid", fgColor="1E3A5F")
+            cell.alignment = Alignment(vertical="center", horizontal="left", indent=1)
         sheet.freeze_panes = "A2"
+        sheet["A1"].comment = Comment(
+            "填写系统中的员工 userid，每人一行。请保留文本格式和前导零，不要填姓名或修改表头。",
+            "填写说明",
+        )
+        sheet["B1"].comment = Comment(
+            "填写非负天数，最多两位小数（例如 1.25 天）；0 表示零天。\n"
+            "在后台选择导入年度并核对预览：匹配名单内覆盖余额，漏列的同年度已有年假余额清零。",
+            "填写说明",
+        )
         stream = io.BytesIO()
         workbook.save(stream)
         return stream.getvalue()

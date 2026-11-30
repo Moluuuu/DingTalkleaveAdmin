@@ -53,12 +53,51 @@ dialog::backdrop { background:rgb(15 23 42 / .38); }
 .preview-actions { position:sticky; bottom:0; display:flex; justify-content:flex-end; gap:8px; flex-wrap:wrap; padding:14px 24px; background:var(--c-surface); border-top:1px solid var(--c-border); }
 .visually-hidden { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; border:0; }
 @media (max-width:600px) { .header { padding:0 16px; } .container { padding:0 12px; } .panel, .preview-content { padding:16px; } .tab { padding:10px 12px; } }
+.leave-switch { position: relative; }
+.leave-switch h1 button { font: inherit; color: inherit; background: transparent; border: 0; padding: 4px; cursor: pointer; }
+.leave-switch nav { position: absolute; z-index: 20; inset-inline-start: 0; top: 100%; min-width: max-content; padding: 6px; background: #fff; color: #1e293b; border: 1px solid #cbd5e1; border-radius: 8px; box-shadow: 0 6px 18px #0f172a22; }
+.leave-switch nav a, .leave-switch nav span { display: block; padding: 8px 12px; }
+.leave-switch nav a { color: #1d4ed8; }
+.leave-switch nav [aria-disabled] { color: #64748b; }
+.leave-switch :focus-visible { outline: 2px solid #2563eb; outline-offset: 2px; }
+.people-filters:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px; }
+.people-filters :is(input, select) { min-height: 36px; padding: 6px 10px; border: 1px solid #cbd5e1; border-radius: 6px; font: inherit; }
+.people-table th, .people-table td { padding: 10px 14px; }
+.people-table th:first-child { width: 30%; }
+.people-table td:nth-child(2) { overflow-wrap: anywhere; }
+.people-table th:last-child, .people-table td:last-child { width: 24%; text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.people-table .unopened { color: #64748b; }
 </style>
 </head>
 <body>
 <header class="header">
-  <h1><label class="visually-hidden" for="leaveKind">假种</label><select id="leaveKind" aria-label="假种" style="font:inherit;color:inherit;border:1px solid #e2e8f0;border-radius:6px;background:#fff;padding:5px 8px" onchange="if(this.value==='/') location.assign('/')"><option value="/">公休</option><option value="/annual" selected>年假</option><option value="" disabled>节假日调休（暂未开放）</option></select> 余额管理后台</h1>
-  <script>window.addEventListener('pageshow', () => { document.getElementById('leaveKind').value = '/annual'; });</script>
+  <div class="leave-switch">
+    <h1><button type="button" aria-expanded="false" aria-controls="leaveLinks">年假余额管理<span aria-hidden="true"> ▾</span></button></h1>
+    <nav id="leaveLinks" aria-label="假种导航" hidden>
+      <span aria-current="page">年假余额管理（当前）</span>
+      <a href="/">公休余额管理</a>
+      <span aria-disabled="true">节假日调休管理（暂未开放）</span>
+    </nav>
+  </div>
+  <script>
+  (() => {
+    const switcher = document.querySelector('.leave-switch');
+    const button = switcher.querySelector('button');
+    const links = switcher.querySelector('nav');
+    const toggle = open => { links.hidden = !open; button.setAttribute('aria-expanded', String(open)); };
+    button.addEventListener('click', () => toggle(links.hidden));
+    switcher.addEventListener('keydown', event => {
+      if (event.key === 'Escape' && !links.hidden) {
+        event.preventDefault();
+        toggle(false);
+        button.focus();
+      }
+    });
+    document.addEventListener('click', event => { if (!switcher.contains(event.target)) toggle(false); });
+    switcher.addEventListener('focusout', event => { if (!switcher.contains(event.relatedTarget)) toggle(false); });
+    window.addEventListener('pageshow', () => toggle(false));
+  })();
+  </script>
 </header>
 <main class="container">
   <div class="toolbar">
@@ -77,6 +116,12 @@ dialog::backdrop { background:rgb(15 23 42 / .38); }
     <button class="tab" type="button" data-tab="snapshots" aria-selected="false">备份记录</button>
   </nav>
   <section class="panel" aria-label="年假记录">
+    <div id="peopleFilters" class="people-filters">
+      <label for="peopleSearch">搜索人员</label>
+      <input id="peopleSearch" type="search" placeholder="姓名或 userid" autocomplete="off">
+      <label for="peopleAccount">建账状态</label>
+      <select id="peopleAccount"><option value="">全部</option><option value="open">已建账</option><option value="missing">未开账</option></select>
+    </div>
     <p id="tableStatus" class="status" role="status" aria-live="polite"></p>
     <div class="table-wrap"><table><thead id="tableHead"></thead><tbody id="tableBody"></tbody></table></div>
   </section>
@@ -221,7 +266,7 @@ function setBusy(busy) {
   byId('checkCommit').disabled = busy;
 }
 function formatUnits(value) {
-  if (value === null || value === undefined) return '未建账';
+  if (value === null || value === undefined) return '未开账';
   if (!Number.isSafeInteger(value)) return '数据异常（' + String(value) + '）';
   const sign = value < 0 ? '-' : '';
   const digits = String(Math.abs(value)).padStart(3, '0');
@@ -244,16 +289,28 @@ function setHead(labels) {
   });
   byId('tableHead').replaceChildren(row);
 }
+let peopleRows = null;
+function filterPeople() {
+  if (state.tab === 'people' && peopleRows) renderRows(peopleRows);
+}
+byId('peopleSearch').addEventListener('input', filterPeople);
+byId('peopleAccount').addEventListener('change', filterPeople);
 function renderRows(rows) {
   const body = byId('tableBody');
   body.replaceChildren();
   if (state.tab === 'people') {
     setHead(['姓名', 'userid', '年假余额']);
+    const query = byId('peopleSearch').value.trim().toLowerCase();
+    const account = byId('peopleAccount').value;
+    rows = rows.filter(item => {
+      const searchable = String(item.name ?? '').toLowerCase().includes(query) || String(item.userid).toLowerCase().includes(query);
+      return searchable && (!account || (item.balance_units == null ? 'missing' : 'open') === account);
+    });
     rows.forEach(item => {
       const row = document.createElement('tr');
       cell(row, item.name);
       cell(row, item.userid);
-      cell(row, formatUnits(item.balance_units), 'num');
+      cell(row, formatUnits(item.balance_units), item.balance_units == null ? 'num unopened' : 'num');
       body.appendChild(row);
     });
   } else {
@@ -280,6 +337,9 @@ function renderRows(rows) {
 }
 async function loadCurrent() {
   const requestId = ++state.requestId;
+  peopleRows = null;
+  byId('peopleFilters').hidden = state.tab !== 'people';
+  byId('tableHead').closest('table').classList.toggle('people-table', state.tab === 'people');
   byId('tableHead').replaceChildren();
   byId('tableBody').replaceChildren();
   byId('tableStatus').textContent = '加载中…';
@@ -287,7 +347,10 @@ async function loadCurrent() {
     const year = selectedYear();
     const data = await readJson(await request(state.tab + '?year=' + encodeURIComponent(year)));
     if (!Array.isArray(data.rows)) throw new Error('服务器返回的记录格式无效');
-    if (requestId === state.requestId) renderRows(data.rows);
+    if (requestId === state.requestId) {
+      if (state.tab === 'people') peopleRows = data.rows;
+      renderRows(data.rows);
+    }
   } catch (error) {
     if (requestId === state.requestId) byId('tableStatus').textContent = error.status === 401 ? '请先登录' : (error.message || '加载失败');
   }

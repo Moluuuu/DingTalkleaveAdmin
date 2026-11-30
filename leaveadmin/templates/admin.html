@@ -199,6 +199,13 @@ input, select { font-family:inherit; }
 #loginOverlay .modal { text-align:center; }
 #loginOverlay input { text-align:center; }
 
+.leave-switch { position: relative; }
+.leave-switch h1 button { font: inherit; color: inherit; background: transparent; border: 0; padding: 4px; cursor: pointer; }
+.leave-switch nav { position: absolute; z-index: 20; inset-inline-start: 0; top: 100%; min-width: max-content; padding: 6px; background: #fff; color: #1e293b; border: 1px solid #cbd5e1; border-radius: 8px; box-shadow: 0 6px 18px #0f172a22; }
+.leave-switch nav a, .leave-switch nav span { display: block; padding: 8px 12px; }
+.leave-switch nav a { color: #1d4ed8; }
+.leave-switch nav [aria-disabled] { color: #64748b; }
+.leave-switch :focus-visible { outline: 2px solid #2563eb; outline-offset: 2px; }
 </style>
 </head>
 <body>
@@ -214,8 +221,33 @@ input, select { font-family:inherit; }
 </div>
 
 <div class="header">
-  <h1><select id="leaveKind" aria-label="假种" style="font:inherit;color:inherit;border:1px solid #e2e8f0;border-radius:6px;background:#fff;padding:5px 8px" onchange="if(this.value==='/annual') location.assign('/annual')"><option value="/" selected>公休</option><option value="/annual">年假</option><option value="" disabled>节假日调休（暂未开放）</option></select> 余额管理后台</h1>
-  <script>window.addEventListener('pageshow', () => { document.getElementById('leaveKind').value = '/'; });</script>
+  <div class="leave-switch">
+    <h1><button type="button" aria-expanded="false" aria-controls="leaveLinks">公休余额管理<span aria-hidden="true"> ▾</span></button></h1>
+    <nav id="leaveLinks" aria-label="假种导航" hidden>
+      <span aria-current="page">公休余额管理（当前）</span>
+      <a href="/annual">年假余额管理</a>
+      <span aria-disabled="true">节假日调休管理（暂未开放）</span>
+    </nav>
+  </div>
+  <script>
+  (() => {
+    const switcher = document.querySelector('.leave-switch');
+    const button = switcher.querySelector('button');
+    const links = switcher.querySelector('nav');
+    const toggle = open => { links.hidden = !open; button.setAttribute('aria-expanded', String(open)); };
+    button.addEventListener('click', () => toggle(links.hidden));
+    switcher.addEventListener('keydown', event => {
+      if (event.key === 'Escape' && !links.hidden) {
+        event.preventDefault();
+        toggle(false);
+        button.focus();
+      }
+    });
+    document.addEventListener('click', event => { if (!switcher.contains(event.target)) toggle(false); });
+    switcher.addEventListener('focusout', event => { if (!switcher.contains(event.relatedTarget)) toggle(false); });
+    window.addEventListener('pageshow', () => toggle(false));
+  })();
+  </script>
   <div class="header-actions">
     <button class="btn-default" onclick="syncContacts()">同步通讯录</button>
     <button class="btn-default" onclick="refreshBalances()">刷新余额</button>
