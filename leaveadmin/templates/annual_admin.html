@@ -15,18 +15,18 @@ button:disabled { opacity:.5; cursor:not-allowed; }
 .header { background:var(--c-surface); padding:0 24px; min-height:56px; display:flex; align-items:center; border-bottom:1px solid var(--c-border); box-shadow:0 1px 2px rgb(0 0 0 / .05); }
 .header h1 { margin:0; font-size:16px; font-weight:600; color:var(--c-heading); }
 .container { max-width:1400px; margin:20px auto; padding:0 20px; }
-.toolbar { display:flex; gap:12px; margin-bottom:16px; align-items:end; flex-wrap:wrap; }
-.field { display:flex; flex-direction:column; gap:4px; }
+.toolbar { display:flex; gap:8px; margin-bottom:12px; align-items:end; flex-wrap:wrap; }
+.toolbar-spacer { flex:1; }
+.field { display:flex; flex-direction:column; gap:4px; min-width:0; }
 .field label { font-size:13px; font-weight:500; }
-input { padding:8px 12px; border:1px solid var(--c-border); border-radius:6px; color:var(--c-heading); background:var(--c-surface); }
-#year { width:110px; }
+input:not([type="checkbox"]), select { max-width:100%; padding:8px 12px; border:1px solid var(--c-border); border-radius:6px; color:var(--c-heading); background:var(--c-surface); }
 button { border:1px solid var(--c-border); border-radius:6px; padding:8px 14px; background:var(--c-surface); color:var(--c-heading); }
 button:hover:not(:disabled) { background:var(--c-bg); }
 .btn-primary { border-color:var(--c-primary); background:var(--c-primary); color:#fff; }
 .btn-primary:hover:not(:disabled) { background:var(--c-primary-h); }
 .tabs { display:flex; gap:2px; padding-left:4px; }
 .tab { padding:10px 20px; border:0; border-bottom:2px solid transparent; border-radius:0; background:transparent; color:var(--c-muted); }
-.tab[aria-selected="true"] { color:var(--c-primary); border-bottom-color:var(--c-primary); font-weight:600; }
+.tab[aria-pressed="true"] { color:var(--c-primary); border-bottom-color:var(--c-primary); font-weight:600; }
 .panel { padding:20px; background:var(--c-surface); border:1px solid var(--c-border); border-top:0; border-radius:0 0 10px 10px; box-shadow:0 1px 2px rgb(0 0 0 / .05); }
 .hint { margin:0 0 14px; color:var(--c-muted); }
 .status { min-height:1.5em; margin:8px 0; white-space:pre-wrap; overflow-wrap:anywhere; }
@@ -35,7 +35,8 @@ button:hover:not(:disabled) { background:var(--c-bg); }
 table { width:100%; border-collapse:collapse; font-size:13px; }
 th, td { padding:10px 12px; text-align:left; border-bottom:1px solid var(--c-border); vertical-align:top; overflow-wrap:anywhere; }
 th { background:var(--c-bg); color:var(--c-heading); font-weight:600; }
-td.num, th.num { text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap; }
+.num, .nowrap { white-space:nowrap; }
+.num { text-align:right; font-variant-numeric:tabular-nums; }
 pre { margin:8px 0; font:12px/1.5 ui-monospace,monospace; white-space:pre-wrap; overflow-wrap:anywhere; }
 details summary { cursor:pointer; color:var(--c-primary); }
 dialog { border:0; border-radius:12px; padding:0; color:var(--c-body); box-shadow:0 20px 25px -5px rgb(0 0 0 / .15); }
@@ -45,6 +46,7 @@ dialog::backdrop { background:rgb(15 23 42 / .38); }
 .login input, .login button { width:100%; }
 .login input { text-align:center; }
 .preview { width:min(1000px, calc(100% - 32px)); max-height:85vh; }
+.adjust { width:min(620px, calc(100% - 32px)); }
 .preview-content { padding:24px; }
 .preview h2, .preview h3 { color:var(--c-heading); }
 .preview h2 { margin:0 0 8px; font-size:18px; }
@@ -52,7 +54,7 @@ dialog::backdrop { background:rgb(15 23 42 / .38); }
 .preview-warning { padding:12px; border:1px solid #fde68a; border-radius:6px; background:#fffbeb; color:#78350f; }
 .preview-actions { position:sticky; bottom:0; display:flex; justify-content:flex-end; gap:8px; flex-wrap:wrap; padding:14px 24px; background:var(--c-surface); border-top:1px solid var(--c-border); }
 .visually-hidden { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; border:0; }
-@media (max-width:600px) { .header { padding:0 16px; } .container { padding:0 12px; } .panel, .preview-content { padding:16px; } .tab { padding:10px 12px; } }
+[hidden] { display:none !important; }
 .leave-switch { position: relative; }
 .leave-switch h1 button { font: inherit; color: inherit; background: transparent; border: 0; padding: 4px; cursor: pointer; }
 .leave-switch nav { position: absolute; z-index: 20; inset-inline-start: 0; top: 100%; min-width: max-content; padding: 6px; background: #fff; color: #1e293b; border: 1px solid #cbd5e1; border-radius: 8px; box-shadow: 0 6px 18px #0f172a22; }
@@ -60,13 +62,23 @@ dialog::backdrop { background:rgb(15 23 42 / .38); }
 .leave-switch nav a { color: #1d4ed8; }
 .leave-switch nav [aria-disabled] { color: #64748b; }
 .leave-switch :focus-visible { outline: 2px solid #2563eb; outline-offset: 2px; }
-.people-filters:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px; }
-.people-filters :is(input, select) { min-height: 36px; padding: 6px 10px; border: 1px solid #cbd5e1; border-radius: 6px; font: inherit; }
-.people-table th, .people-table td { padding: 10px 14px; }
-.people-table th:first-child { width: 30%; }
-.people-table td:nth-child(2) { overflow-wrap: anywhere; }
-.people-table th:last-child, .people-table td:last-child { width: 24%; text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.people-table .unopened { color: #64748b; }
+.period-row, .people-meta { display:flex; flex-wrap:wrap; align-items:center; gap:8px 12px; margin-bottom:8px; }
+.period-row p { margin:0; color:var(--c-heading); font-weight:600; }
+.period-row { margin-bottom:16px; }
+.people-filters input { width:200px; }
+.people-filters select { width:160px; }
+.people-table .check { width:44px; text-align:center; }
+.people-table .check input { margin:0; accent-color:var(--c-primary); }
+.people-table .num { width:130px; }
+.adjust .field { margin-bottom:10px; }
+.small-button { padding:4px 10px; font-size:13px; }
+@media (max-width:600px) {
+  .header { padding:0 16px; }
+  .container { padding:0 12px; }
+  .panel, .preview-content { padding:16px; }
+  .tab { padding:10px 12px; }
+  .toolbar-spacer { flex-basis:100%; }
+}
 </style>
 </head>
 <body>
@@ -100,30 +112,42 @@ dialog::backdrop { background:rgb(15 23 42 / .38); }
   </script>
 </header>
 <main class="container">
+  <div class="period-row">
+    <p id="periodStatus" role="status">等待加载当前年假账期…</p>
+    <button id="retryPeriod" class="small-button" type="button" hidden>重新获取账期</button>
+  </div>
   <div class="toolbar">
-    <div class="field"><label for="year">年度</label><input id="year" type="text" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="off"></div>
     <button id="downloadTemplate" type="button">下载导入模板</button>
     <div class="field"><label for="importFile">年假全量覆盖文件（.xlsx）</label><input id="importFile" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"></div>
-    <button id="previewButton" class="btn-primary" type="button">预览导入</button>
-    <button id="resumeButton" type="button" hidden>继续确认原预览</button>
+    <button id="previewButton" class="btn-primary" type="button" disabled>预览导入</button>
+    <button id="resumeButton" type="button" hidden>继续核对原预览</button>
   </div>
-  <p class="hint">按 userid 精确匹配。文件中未列出的本年度已建账人员将清零；确认前不会导入。</p>
+  <p class="hint">按 userid 精确匹配。文件中未列出的本账期已建账人员将清零；确认前不会导入。</p>
   <p id="status" class="status" role="status" aria-live="polite"></p>
   <pre id="errorDetails" class="error" aria-live="polite" hidden></pre>
   <nav class="tabs" aria-label="年假管理">
-    <button class="tab" type="button" data-tab="people" aria-selected="true">人员管理</button>
-    <button class="tab" type="button" data-tab="logs" aria-selected="false">操作日志</button>
-    <button class="tab" type="button" data-tab="snapshots" aria-selected="false">备份记录</button>
+    <button class="tab" type="button" data-tab="people" aria-pressed="true">人员管理</button>
+    <button class="tab" type="button" data-tab="logs" aria-pressed="false">操作日志</button>
+    <button class="tab" type="button" data-tab="snapshots" aria-pressed="false">备份记录</button>
   </nav>
   <section class="panel" aria-label="年假记录">
-    <div id="peopleFilters" class="people-filters">
-      <label for="peopleSearch">搜索人员</label>
-      <input id="peopleSearch" type="search" placeholder="姓名或 userid" autocomplete="off">
-      <label for="peopleAccount">建账状态</label>
-      <select id="peopleAccount"><option value="">全部</option><option value="open">已建账</option><option value="missing">未开账</option></select>
+    <div id="peopleFilters" class="toolbar people-filters">
+      <label for="peopleSearch" class="visually-hidden">搜索姓名或 userId</label>
+      <input id="peopleSearch" type="search" placeholder="搜索姓名/userId" autocomplete="off">
+      <label for="peopleDept" class="visually-hidden">筛选部门</label>
+      <select id="peopleDept"><option value="">全部部门</option></select>
+      <label for="peopleJob" class="visually-hidden">筛选职位</label>
+      <select id="peopleJob"><option value="">全部职位</option></select>
+      <span class="toolbar-spacer"></span>
+      <button id="refreshPeople" type="button" disabled>刷新下方余额</button>
+      <button id="openAdjust" class="btn-primary" type="button" disabled>调整</button>
+    </div>
+    <div id="peopleMeta" class="people-meta" hidden>
+      <span id="selectionStatus" role="status"></span>
+      <button id="clearSelection" class="small-button" type="button" hidden>清除勾选</button>
     </div>
     <p id="tableStatus" class="status" role="status" aria-live="polite"></p>
-    <div class="table-wrap"><table><thead id="tableHead"></thead><tbody id="tableBody"></tbody></table></div>
+    <div class="table-wrap"><table id="recordsTable"><thead id="tableHead"></thead><tbody id="tableBody"></tbody></table></div>
   </section>
 </main>
 <dialog id="loginDialog" class="login" aria-labelledby="loginTitle">
@@ -150,14 +174,41 @@ dialog::backdrop { background:rgb(15 23 42 / .38); }
     <button id="confirmPreview" class="btn-primary" type="button">确认导入</button>
   </div>
 </dialog>
+<dialog id="adjustDialog" class="preview adjust" aria-labelledby="adjustTitle" aria-describedby="adjustScope">
+  <form id="adjustForm">
+    <div class="preview-content">
+      <h2 id="adjustTitle">调整年假余额</h2>
+      <p id="adjustScope" class="hint"></p>
+      <div class="field"><label for="adjustOperation">调整方式</label><select id="adjustOperation"><option value="add">增加</option><option value="subtract">扣减</option><option value="set">设为</option></select></div>
+      <div class="field"><label for="adjustDays">天数（最多两位小数）</label><input id="adjustDays" type="text" inputmode="decimal" autocomplete="off" required></div>
+      <div class="field"><label for="adjustReason">调整原因</label><input id="adjustReason" type="text" required></div>
+      <div id="adjustPreview" hidden>
+        <p id="adjustSummary" class="preview-warning"></p>
+        <div class="table-wrap">
+          <table><thead><tr><th scope="col">姓名</th><th scope="col">userid</th><th scope="col" class="num">当前余额</th><th scope="col" class="num">预计余额</th></tr></thead><tbody id="adjustRows"></tbody></table>
+        </div>
+      </div>
+      <p id="adjustStatus" class="status error" role="status"></p>
+    </div>
+    <div class="preview-actions">
+      <button id="cancelAdjust" type="button">取消</button>
+      <button id="submitAdjust" class="btn-primary" type="submit">预览调整</button>
+    </div>
+  </form>
+</dialog>
 <script>
 'use strict';
 const byId = id => document.getElementById(id);
-const yearInput = byId('year');
 const fileInput = byId('importFile');
 const loginDialog = byId('loginDialog');
 const previewDialog = byId('previewDialog');
-const state = {tab:'people', preview:null, busy:false, ambiguous:false, restorePreview:false, requestId:0};
+const adjustDialog = byId('adjustDialog');
+const XLSX_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+const operationLabels = {add:'增加', subtract:'扣减', set:'设为'};
+const state = {
+  tab:'people', period:null, people:[], visible:[], peopleReady:false, selected:new Set(),
+  preview:null, adjust:null, busy:false, committing:false, ambiguous:false, restoreDialog:null, requestId:0
+};
 
 // Reuse the public admin's existing shared-password session and expiration.
 function getAuthPassword() {
@@ -173,11 +224,10 @@ function getAuthPassword() {
   } catch (_) { return ''; }
 }
 function showLogin() {
-  if (previewDialog.open) {
-    state.restorePreview = true;
-    previewDialog.close();
-  }
-  if (!loginDialog.open) loginDialog.showModal();
+  if (loginDialog.open) return;
+  state.restoreDialog = [previewDialog, adjustDialog].find(dialog => dialog.open) || null;
+  state.restoreDialog?.close();
+  loginDialog.showModal();
   byId('loginPassword').value = '';
   byId('loginError').textContent = '';
   byId('loginPassword').focus();
@@ -197,12 +247,14 @@ byId('loginForm').addEventListener('submit', async event => {
     localStorage.setItem('leaveAdminAuth', JSON.stringify({pwd:password, ts:Date.now()}));
     byId('loginPassword').value = '';
     loginDialog.close();
-    loadCurrent();
-    if (state.restorePreview && state.preview) {
-      state.restorePreview = false;
+    const dialog = state.restoreDialog;
+    state.restoreDialog = null;
+    if (dialog === previewDialog && state.preview) {
       previewDialog.showModal();
-      byId('cancelPreview').focus();
+    } else if (dialog === adjustDialog && state.adjust) {
+      adjustDialog.showModal();
     }
+    loadPage();
   } catch (error) {
     byId('loginError').textContent = error.message || '登录失败，请重试';
   } finally { button.disabled = false; }
@@ -210,11 +262,8 @@ byId('loginForm').addEventListener('submit', async event => {
 
 function errorFromResponse(response, data) {
   const detail = data && data.detail;
-  const message = (detail && detail.message) || (data && data.message) || ('请求失败（HTTP ' + response.status + '）');
-  const error = new Error(message);
-  error.status = response.status;
-  error.detail = detail;
-  return error;
+  const message = detail?.message || data?.message || (typeof detail === 'string' && detail) || ('请求失败（HTTP ' + response.status + '）');
+  return Object.assign(new Error(message), {status:response.status, detail});
 }
 async function readJson(response) {
   if (response.status === 401) {
@@ -223,23 +272,22 @@ async function readJson(response) {
   }
   let data;
   try { data = await response.json(); }
-  catch (_) {
-    const error = new Error('服务器响应格式无效（HTTP ' + response.status + '）');
-    error.status = response.status;
-    throw error;
-  }
+  catch (_) { throw Object.assign(new Error('服务器响应格式无效（HTTP ' + response.status + '）'), {status:response.status}); }
   if (!response.ok) throw errorFromResponse(response, data);
   return data;
 }
-function request(path, options) {
-  options = options || {};
-  options.headers = Object.assign({'X-Auth':getAuthPassword()}, options.headers || {});
-  return fetch('/api/admin/annual/' + path, options);
+function request(path, options = {}) {
+  const headers = {'X-Auth':getAuthPassword(), ...options.headers};
+  return fetch('/api/admin/annual/' + path, {cache:'no-store', ...options, headers});
 }
-function selectedYear() {
-  const year = yearInput.value.trim();
-  if (!/^[0-9]{4}$/.test(year) || year === '0000') throw new Error('请输入四位有效年度（0001–9999）');
-  return year;
+function readAnnual(path, options) { return request(path, options).then(readJson); }
+function postJson(path, body) {
+  return readAnnual(path, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+}
+function yearPath(path, year) { return path + '?year=' + encodeURIComponent(year); }
+function validYear(year) { return typeof year === 'string' && /^[0-9]{4}$/.test(year) && year !== '0000'; }
+function periodRange(period) {
+  return period.start && period.end ? period.start + ' 至 ' + period.end : String(period.year ?? '—');
 }
 function setStatus(message, error) {
   const node = byId('status');
@@ -252,22 +300,34 @@ function showErrorDetails(error) {
   node.hidden = !(detail && detail.errors);
   node.textContent = node.hidden ? '' : JSON.stringify({error_count:detail.error_count, errors:detail.errors}, null, 2);
 }
-function setBusy(busy) {
-  state.busy = busy;
-  yearInput.disabled = busy || state.ambiguous;
-  fileInput.disabled = busy || state.ambiguous;
+function updateControls() {
+  const {busy, ambiguous, period, adjust} = state;
+  fileInput.disabled = busy || ambiguous;
   byId('downloadTemplate').disabled = busy;
-  byId('previewButton').disabled = busy || state.ambiguous;
-  byId('resumeButton').hidden = !state.ambiguous || !state.preview || previewDialog.open;
+  byId('retryPeriod').disabled = busy;
+  byId('previewButton').disabled = busy || ambiguous || !period;
+  byId('resumeButton').hidden = !ambiguous || !state.preview || previewDialog.open;
   byId('resumeButton').disabled = busy;
   byId('cancelPreview').disabled = busy;
   byId('confirmPreview').disabled = busy;
-  byId('checkCommit').hidden = !state.ambiguous;
+  byId('checkCommit').hidden = !ambiguous;
   byId('checkCommit').disabled = busy;
+  const peopleActionsDisabled = busy || !period || !state.peopleReady || !(state.selected.size || state.visible.length);
+  byId('refreshPeople').disabled = peopleActionsDisabled;
+  byId('openAdjust').disabled = peopleActionsDisabled || ambiguous;
+  for (const id of ['adjustOperation', 'adjustDays', 'adjustReason']) byId(id).disabled = busy || !!adjust?.payload;
+  byId('cancelAdjust').disabled = busy;
+  byId('submitAdjust').disabled = busy || !adjust || (!adjust.uncertain && period?.year !== adjust.period.year);
+  document.querySelectorAll('.rollback-button').forEach(button => { button.disabled = busy || ambiguous; });
+}
+function setBusy(busy) {
+  state.busy = busy;
+  updateControls();
 }
 function formatUnits(value) {
-  if (value === null || value === undefined) return '未开账';
+  if (value == null) return '未开账';
   if (!Number.isSafeInteger(value)) return '数据异常（' + String(value) + '）';
+  if (value === 0) return '0 天';
   const sign = value < 0 ? '-' : '';
   const digits = String(Math.abs(value)).padStart(3, '0');
   return sign + digits.slice(0, -2) + '.' + digits.slice(-2) + ' 天';
@@ -279,7 +339,7 @@ function cell(row, value, className) {
   row.appendChild(td);
   return td;
 }
-function setHead(labels) {
+function headingRow(labels) {
   const row = document.createElement('tr');
   labels.forEach(label => {
     const th = document.createElement('th');
@@ -287,84 +347,376 @@ function setHead(labels) {
     th.textContent = label;
     row.appendChild(th);
   });
-  byId('tableHead').replaceChildren(row);
+  return row;
 }
-let peopleRows = null;
-function filterPeople() {
-  if (state.tab === 'people' && peopleRows) renderRows(peopleRows);
+async function readRows(path) {
+  const data = await readAnnual(path);
+  if (!Array.isArray(data?.rows)) throw new Error('服务器返回的记录格式无效');
+  return data.rows;
 }
-byId('peopleSearch').addEventListener('input', filterPeople);
-byId('peopleAccount').addEventListener('change', filterPeople);
-function renderRows(rows) {
-  const body = byId('tableBody');
-  body.replaceChildren();
-  if (state.tab === 'people') {
-    setHead(['姓名', 'userid', '年假余额']);
-    const query = byId('peopleSearch').value.trim().toLowerCase();
-    const account = byId('peopleAccount').value;
-    rows = rows.filter(item => {
-      const searchable = String(item.name ?? '').toLowerCase().includes(query) || String(item.userid).toLowerCase().includes(query);
-      return searchable && (!account || (item.balance_units == null ? 'missing' : 'open') === account);
-    });
-    rows.forEach(item => {
-      const row = document.createElement('tr');
-      cell(row, item.name);
-      cell(row, item.userid);
-      cell(row, formatUnits(item.balance_units), item.balance_units == null ? 'num unopened' : 'num');
-      body.appendChild(row);
-    });
-  } else {
-    setHead(['批次', '时间', '操作人', '摘要与详情']);
-    rows.forEach(item => {
-      const row = document.createElement('tr');
-      cell(row, item.batch_id);
-      cell(row, item.created_at);
-      cell(row, item.operator);
-      const td = cell(row, '');
-      const summary = document.createElement('pre');
-      summary.textContent = JSON.stringify(item.summary, null, 2);
-      const details = document.createElement('details');
-      const label = document.createElement('summary');
-      label.textContent = '查看完整详情';
-      const content = document.createElement('pre');
-      content.textContent = JSON.stringify(item, null, 2);
-      details.append(label, content);
-      td.append(summary, details);
-      body.appendChild(row);
-    });
+async function readPeople(period, userids) {
+  if (!userids) return readRows(yearPath('people', period.year));
+  const rows = [];
+  // Keep the repeated userid query within proxy URL limits for large selections.
+  for (let index = 0; index < userids.length; index += 50) {
+    const query = new URLSearchParams({year:period.year});
+    userids.slice(index, index + 50).forEach(userid => query.append('userid', userid));
+    rows.push(...await readRows('people?' + query));
   }
+  return rows;
+}
+async function readCurrentPeriod() {
+  const period = await readAnnual('period');
+  if (!Number.isInteger(period?.year) || !validYear(String(period.year)) ||
+      !/^\d{4}-\d{2}-\d{2}$/.test(period.start) || !/^\d{4}-\d{2}-\d{2}$/.test(period.end)) {
+    throw new Error('账期格式无效');
+  }
+  return {...period, year:String(period.year)};
+}
+async function loadPage(currentPeriod) {
+  state.period = null;
+  updateControls();
+  const badge = byId('periodStatus');
+  const retry = byId('retryPeriod');
+  retry.hidden = true;
+  badge.textContent = '正在获取当前年假账期…';
+  try {
+    state.period = currentPeriod && validYear(currentPeriod.year) ? currentPeriod : await readCurrentPeriod();
+    badge.textContent = '当前年假账期：' + periodRange(state.period) + '（北京时间）';
+    if (state.adjust && !state.adjust.uncertain && state.adjust.period.year !== state.period.year) {
+      byId('adjustStatus').textContent = '账期已变更，本批未执行。请取消后按新账期重新预览。';
+    }
+  } catch (error) {
+    badge.textContent = '无法获取当前账期：' + error.message;
+    retry.hidden = error.status === 401;
+  }
+  return loadCurrent();
+}
+function departments(item) {
+  return item.dept_names?.length ? item.dept_names : (item.dept_name ? [item.dept_name] : []);
+}
+function fillFilter(id, values) {
+  const select = byId(id);
+  const previous = select.value;
+  select.length = 1;
+  [...new Set(values.filter(Boolean))].sort((a, b) => a.localeCompare(b, 'zh-CN')).forEach(value => {
+    select.add(new Option(value, value));
+  });
+  select.value = values.includes(previous) ? previous : '';
+}
+function filteredPeople() {
+  const query = byId('peopleSearch').value.trim().toLowerCase();
+  const dept = byId('peopleDept').value;
+  const job = byId('peopleJob').value;
+  return state.people.filter(item => {
+    const matches = String(item.name ?? '').toLowerCase().includes(query) || String(item.userid).toLowerCase().includes(query);
+    return matches && (!dept || departments(item).includes(dept)) && (!job || item.job_title === job);
+  });
+}
+function targets() {
+  return state.selected.size ? state.people.filter(item => state.selected.has(item.userid)) : state.visible;
+}
+function updateSelection() {
+  const checked = state.visible.filter(item => state.selected.has(item.userid)).length;
+  const checkAll = byId('checkAllPeople');
+  if (checkAll) {
+    checkAll.checked = !!checked && checked === state.visible.length;
+    checkAll.indeterminate = !!checked && checked < state.visible.length;
+  }
+  const total = state.selected.size;
+  byId('selectionStatus').textContent = '已勾选 ' + total + ' 人' + (total > checked ? '（含筛选外 ' + (total - checked) + ' 人）' : '');
+  byId('clearSelection').hidden = !total;
+  updateControls();
+}
+function renderPeople() {
+  if (state.tab !== 'people' || !state.peopleReady) return;
+  state.visible = filteredPeople();
+  const head = headingRow(['', '姓名', '部门', '职位', '当前余额']);
+  head.firstElementChild.className = 'check';
+  head.lastElementChild.className = 'num';
+  const checkAll = document.createElement('input');
+  checkAll.id = 'checkAllPeople';
+  checkAll.type = 'checkbox';
+  checkAll.setAttribute('aria-label', '勾选当前筛选结果');
+  checkAll.disabled = !state.visible.length;
+  checkAll.addEventListener('change', () => {
+    state.visible.forEach(item => {
+      if (checkAll.checked) state.selected.add(item.userid);
+      else state.selected.delete(item.userid);
+    });
+    byId('tableBody').querySelectorAll('input').forEach(box => { box.checked = checkAll.checked; });
+    updateSelection();
+  });
+  head.firstElementChild.appendChild(checkAll);
+  byId('tableHead').replaceChildren(head);
+  const body = document.createDocumentFragment();
+  state.visible.forEach(item => {
+    const row = document.createElement('tr');
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.checked = state.selected.has(item.userid);
+    checkbox.setAttribute('aria-label', '勾选 ' + (item.name || item.userid) + '（' + item.userid + '）');
+    checkbox.addEventListener('change', () => {
+      if (checkbox.checked) state.selected.add(item.userid);
+      else state.selected.delete(item.userid);
+      updateSelection();
+    });
+    cell(row, '', 'check').appendChild(checkbox);
+    cell(row, item.name || item.userid).title = item.userid;
+    cell(row, departments(item).join('、') || '—');
+    cell(row, item.job_title || '—');
+    cell(row, formatUnits(item.balance_units ?? 0), 'num');
+    body.appendChild(row);
+  });
+  byId('tableBody').replaceChildren(body);
+  byId('tableStatus').textContent = state.visible.length ? '共 ' + state.visible.length + ' 人' : '没有符合筛选条件的人员';
+  byId('peopleMeta').hidden = false;
+  updateSelection();
+}
+byId('peopleSearch').addEventListener('input', renderPeople);
+byId('peopleDept').addEventListener('change', renderPeople);
+byId('peopleJob').addEventListener('change', renderPeople);
+byId('clearSelection').addEventListener('click', () => {
+  state.selected.clear();
+  byId('tableBody').querySelectorAll('input').forEach(box => { box.checked = false; });
+  updateSelection();
+  (byId('checkAllPeople')?.disabled ? byId('peopleSearch') : byId('checkAllPeople'))?.focus();
+});
+function historySummary(item) {
+  const summary = item.summary || {};
+  if (item.action === 'rollback') return '回滚原批次：' + (item.source_batch_id || '—');
+  if (Number.isInteger(summary.input_count)) {
+    return 'Excel 全量覆盖：新增 ' + summary.insert_count + ' 人、覆盖 ' + summary.update_count + ' 人、清零 ' + summary.clear_count + ' 人';
+  }
+  const operation = operationLabels[item.operation];
+  if (operation) return operation + ' ' + formatUnits(item.days_units) + (item.reason ? ' · ' + item.reason : '');
+  return item.action === 'import' ? 'Excel 全量覆盖' : '年假额度调整';
+}
+function renderHistory(rows, snapshots) {
+  const labels = ['批次', '账期', '时间', '操作人', '摘要与详情'];
+  if (snapshots) labels.push('操作');
+  byId('tableHead').replaceChildren(headingRow(labels));
+  const body = document.createDocumentFragment();
+  rows.forEach(item => {
+    const row = document.createElement('tr');
+    cell(row, item.batch_id);
+    cell(row, periodRange(item), 'nowrap');
+    cell(row, item.created_at);
+    cell(row, item.operator);
+    const td = cell(row, historySummary(item));
+    const details = document.createElement('details');
+    const label = document.createElement('summary');
+    label.textContent = snapshots ? '查看备份详情' : '查看操作详情';
+    const content = document.createElement('pre');
+    details.addEventListener('toggle', () => {
+      if (details.open && !content.textContent) content.textContent = JSON.stringify(item, null, 2);
+    });
+    details.append(label, content);
+    td.appendChild(details);
+    if (snapshots) {
+      const action = cell(row, item.rollback_reason || '不可回滚');
+      if (item.rollbackable === true && validYear(item.year) && item.batch_id) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'small-button rollback-button';
+        button.textContent = '回滚';
+        button.addEventListener('click', () => rollback(item));
+        action.replaceChildren(button);
+      }
+    }
+    body.appendChild(row);
+  });
+  byId('tableBody').replaceChildren(body);
   byId('tableStatus').textContent = rows.length ? '共 ' + rows.length + ' 条' : '暂无记录';
 }
 async function loadCurrent() {
   const requestId = ++state.requestId;
-  peopleRows = null;
-  byId('peopleFilters').hidden = state.tab !== 'people';
-  byId('tableHead').closest('table').classList.toggle('people-table', state.tab === 'people');
+  const {tab, period} = state;
+  const people = tab === 'people';
+  state.peopleReady = false;
+  byId('peopleFilters').hidden = !people;
+  byId('peopleMeta').hidden = true;
+  byId('recordsTable').classList.toggle('people-table', people);
   byId('tableHead').replaceChildren();
   byId('tableBody').replaceChildren();
-  byId('tableStatus').textContent = '加载中…';
+  const status = byId('tableStatus');
+  status.textContent = '加载中…';
+  updateControls();
   try {
-    const year = selectedYear();
-    const data = await readJson(await request(state.tab + '?year=' + encodeURIComponent(year)));
-    if (!Array.isArray(data.rows)) throw new Error('服务器返回的记录格式无效');
-    if (requestId === state.requestId) {
-      if (state.tab === 'people') peopleRows = data.rows;
-      renderRows(data.rows);
+    if (people && !period) throw new Error('当前账期未加载，无法读取年假余额');
+    const rows = people ? await readPeople(period) : await readRows(tab);
+    if (requestId !== state.requestId || (people && period !== state.period)) return;
+    if (people) {
+      state.people = rows;
+      const available = new Set(rows.map(item => item.userid));
+      state.selected.forEach(userid => { if (!available.has(userid)) state.selected.delete(userid); });
+      fillFilter('peopleDept', rows.flatMap(departments));
+      fillFilter('peopleJob', rows.map(item => item.job_title));
+      state.peopleReady = true;
+      renderPeople();
+    } else {
+      renderHistory(rows, tab === 'snapshots');
     }
   } catch (error) {
-    if (requestId === state.requestId) byId('tableStatus').textContent = error.status === 401 ? '请先登录' : (error.message || '加载失败');
-  }
+    if (requestId === state.requestId) status.textContent = error.status === 401 ? '请先登录' : (error.message || '加载失败');
+  } finally { updateControls(); }
 }
 document.querySelectorAll('.tab').forEach(button => {
   button.addEventListener('click', () => {
     state.tab = button.dataset.tab;
-    document.querySelectorAll('.tab').forEach(item => item.setAttribute('aria-selected', String(item === button)));
+    document.querySelectorAll('.tab').forEach(item => item.setAttribute('aria-pressed', String(item === button)));
     loadCurrent();
   });
 });
-yearInput.addEventListener('change', () => { setStatus('', false); showErrorDetails({}); loadCurrent(); });
-fileInput.addEventListener('change', () => { setStatus('', false); showErrorDetails({}); });
+byId('retryPeriod').addEventListener('click', loadPage);
+byId('refreshPeople').addEventListener('click', async () => {
+  if (byId('refreshPeople').disabled) return;
+  const period = state.period;
+  const userids = targets().map(item => item.userid);
+  const requested = new Set(userids);
+  const source = state.selected.size ? '已勾选' : '筛选结果中的';
+  setBusy(true);
+  showErrorDetails({});
+  setStatus('正在从年假账本刷新' + source + ' ' + userids.length + ' 人的余额…');
+  try {
+    const current = await readCurrentPeriod();
+    if (current.year !== period.year) {
+      await loadPage(current);
+      setStatus('年假账期已更新，已重新读取本期人员列表。');
+      return;
+    }
+    const rows = await readPeople(current, userids);
+    const latest = await readCurrentPeriod();
+    if (latest.year !== current.year) {
+      await loadPage(latest);
+      setStatus('年假账期已更新，已重新读取本期人员列表。');
+      return;
+    }
+    if (period !== state.period) return;
+    const updated = new Map(rows.filter(item => requested.has(item.userid)).map(item => [item.userid, item.balance_units ?? 0]));
+    state.people = state.people.map(item => updated.has(item.userid) ? {...item, balance_units:updated.get(item.userid)} : item);
+    renderPeople();
+    const missing = requested.size - updated.size;
+    setStatus('已刷新 ' + updated.size + ' 人的年假余额。' + (missing ? '另有 ' + missing + ' 人未返回，未更新其余额显示。' : ''), !!missing);
+  } catch (error) {
+    setStatus('余额未刷新：' + error.message, true);
+  } finally { setBusy(false); }
+});
 
+function uncertainWrite(error) {
+  return !error.status || error.status >= 500 || (error.status >= 200 && error.status < 300);
+}
+function requireReceipt(result, year) {
+  if (typeof result?.batch_id !== 'string' || !result.batch_id || typeof result.duplicate !== 'boolean' ||
+    result.kind !== 'annual' || String(result.year) !== year) {
+    throw new Error('写入回执格式或账期不一致');
+  }
+}
+byId('openAdjust').addEventListener('click', () => {
+  if (byId('openAdjust').disabled) return;
+  const people = targets();
+  state.adjust = {period:state.period, userids:people.map(item => item.userid), payload:null, uncertain:false};
+  byId('adjustForm').reset();
+  byId('adjustScope').textContent = periodRange(state.adjust.period) + ' · ' + (state.selected.size ? '已勾选' : '筛选结果') + ' ' + people.length + ' 人';
+  byId('adjustPreview').hidden = true;
+  byId('adjustStatus').textContent = '';
+  byId('submitAdjust').textContent = '预览调整';
+  updateControls();
+  adjustDialog.showModal();
+  byId('adjustOperation').focus();
+});
+function cancelAdjust() {
+  if (state.busy) return;
+  if (state.adjust?.uncertain && !window.confirm('本批结果尚未确认。关闭不会撤销可能已经完成的调整；请先核对操作日志，不要直接新建同样的调整。仍要关闭吗？')) return;
+  state.adjust = null;
+  adjustDialog.close();
+  updateControls();
+}
+byId('cancelAdjust').addEventListener('click', cancelAdjust);
+adjustDialog.addEventListener('cancel', event => { event.preventDefault(); cancelAdjust(); });
+byId('adjustForm').addEventListener('submit', async event => {
+  event.preventDefault();
+  if (byId('submitAdjust').disabled) return;
+  const current = state.adjust;
+  const status = byId('adjustStatus');
+  const submitting = !!current.payload;
+  setBusy(true);
+  status.textContent = submitting ? '正在调整…' : '正在读取本账期余额…';
+  try {
+    if (submitting) {
+      const result = await postJson(yearPath('adjust', current.period.year), current.payload);
+      requireReceipt(result, current.period.year);
+      state.adjust = null;
+      adjustDialog.close();
+      showErrorDetails({});
+      setStatus((result.duplicate ? '该批次之前已调整：' : '调整成功，批次：') + result.batch_id);
+      loadCurrent();
+      return;
+    }
+    const operation = byId('adjustOperation').value;
+    const days = byId('adjustDays').value.trim();
+    const reason = byId('adjustReason').value.trim();
+    const parts = /^(\d+)(?:\.(\d{1,2}))?$/.exec(days);
+    const units = parts ? Number(parts[1] + (parts[2] || '').padEnd(2, '0')) : NaN;
+    if (!Number.isSafeInteger(units) || (operation !== 'set' && units === 0)) {
+      throw new Error('请输入有效天数（最多两位小数）；只有「设为」可以填写 0。');
+    }
+    if (!reason) throw new Error('请填写调整原因。');
+    const rows = new Map((await readPeople(current.period, current.userids)).map(item => [item.userid, item]));
+    if (current.userids.some(userid => !rows.has(userid))) {
+      throw new Error('部分人员未返回余额。本批未提交；请刷新页面后核对人员。');
+    }
+    const list = document.createDocumentFragment();
+    current.userids.forEach(userid => {
+      const item = rows.get(userid);
+      const before = item.balance_units ?? 0;
+      const after = operation === 'set' ? units : operation === 'add' ? before + units : Math.max(0, before - units);
+      if (!Number.isSafeInteger(before) || !Number.isSafeInteger(after)) throw new Error('存在无法显示的余额，未提交调整。');
+      const row = document.createElement('tr');
+      cell(row, item.name || userid);
+      cell(row, userid);
+      cell(row, formatUnits(before), 'num');
+      cell(row, formatUnits(after), 'num');
+      list.appendChild(row);
+    });
+    current.payload = {userids:current.userids, operation, days, reason, request_id:crypto.randomUUID()};
+    byId('adjustRows').replaceChildren(list);
+    byId('adjustSummary').textContent = '将为以下人员' + operationLabels[operation] + ' ' + days + ' 天，原因：' + reason + '。' +
+      (operation === 'subtract' ? '余额不足时扣减至 0 天。' : '') + '实际余额以提交时账本为准；调整会生成操作日志和变更前备份。';
+    byId('adjustPreview').hidden = false;
+    byId('submitAdjust').textContent = '确认执行';
+    status.textContent = '';
+  } catch (error) {
+    if (submitting && (current.uncertain || uncertainWrite(error))) {
+      current.uncertain = true;
+      byId('submitAdjust').textContent = '重试同一批调整';
+      status.textContent = '调整结果尚未确认。请重试同一批调整，或核对操作日志。' + (error.status ? '\n' + error.message : '');
+    } else {
+      status.textContent = error.message || '调整失败';
+    }
+    if (error.status === 409) loadPage();
+  } finally { setBusy(false); }
+});
+async function rollback(item) {
+  if (state.busy || state.ambiguous || item.rollbackable !== true || !validYear(item.year)) return;
+  const confirmed = window.confirm('回滚批次 ' + item.batch_id + '？\n原账期：' + periodRange(item) + '\n仅恢复该批次的变更。若之后有余额变更，服务端将拒绝回滚。');
+  if (!confirmed) return;
+  setBusy(true);
+  showErrorDetails({});
+  setStatus('正在回滚原批次…');
+  try {
+    const result = await postJson('rollback', {year:item.year, batch_id:item.batch_id});
+    requireReceipt(result, item.year);
+    setStatus((result.duplicate ? '该批次之前已回滚：' : '回滚成功，回滚批次：') + result.batch_id);
+  } catch (error) {
+    setStatus(uncertainWrite(error) ? '回滚结果尚未确认，请核对操作日志或重试原批次。' : ('未能回滚：' + error.message), true);
+  } finally {
+    setBusy(false);
+    loadCurrent();
+  }
+}
+
+fileInput.addEventListener('change', () => { setStatus(''); showErrorDetails({}); });
 byId('downloadTemplate').addEventListener('click', async () => {
   setBusy(true);
   try {
@@ -406,14 +758,7 @@ function appendPlanList(container, title, items, unmatched) {
     wrap.className = 'table-wrap';
     const table = document.createElement('table');
     const head = document.createElement('thead');
-    const headRow = document.createElement('tr');
-    (unmatched ? ['Excel 行', 'userid'] : ['Excel 行', 'userid', '姓名', '原余额', '导入后余额']).forEach(label => {
-      const th = document.createElement('th');
-      th.scope = 'col';
-      th.textContent = label;
-      headRow.appendChild(th);
-    });
-    head.appendChild(headRow);
+    head.appendChild(headingRow(unmatched ? ['Excel 行', 'userid'] : ['Excel 行', 'userid', '姓名', '原余额', '导入后余额']));
     const body = document.createElement('tbody');
     items.forEach(item => {
       const row = document.createElement('tr');
@@ -433,9 +778,9 @@ function appendPlanList(container, title, items, unmatched) {
   container.appendChild(section);
 }
 function renderPreview() {
-  const plan = state.preview.plan;
+  const {plan, period, requiresContinue} = state.preview;
   const s = plan.summary;
-  byId('previewTitle').textContent = '确认 ' + state.preview.year + ' 年年假全量覆盖';
+  byId('previewTitle').textContent = '确认年假全量覆盖：' + periodRange(period);
   byId('previewWarning').textContent = s.matched_count === 0 && s.clear_count > 0
     ? '警告：文件中没有匹配人员，但确认导入仍会清零下列已建账人员。未匹配行将跳过，请逐项核对。'
     : '确认后将覆盖匹配人员的额度，并清零下列文件外已建账人员。未匹配行将跳过，请逐项核对。';
@@ -446,77 +791,83 @@ function renderPreview() {
   appendPlanList(lists, '覆盖', plan.updates, false);
   appendPlanList(lists, '表外清零', plan.clears, false);
   appendPlanList(lists, '未匹配，导入时跳过', plan.unmatched, true);
-  byId('confirmPreview').textContent = plan.requires_continue ? '仍然导入' : '确认导入';
+  byId('confirmPreview').textContent = requiresContinue ? '仍然导入' : '确认导入';
   byId('cancelPreview').textContent = state.ambiguous ? '关闭，稍后核对' : '本批作废';
 }
 byId('previewButton').addEventListener('click', async () => {
+  const period = state.period;
+  if (!period || state.busy || state.ambiguous) return;
   showErrorDetails({});
   try {
-    const year = selectedYear();
     const file = fileInput.files[0];
     if (!file) throw new Error('请选择 Excel 文件');
     setBusy(true);
-    setStatus('正在预览，尚未写入额度…', false);
-    const plan = await readJson(await request('preview?year=' + encodeURIComponent(year), {
-      method:'POST', headers:{'Content-Type':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}, body:file
-    }));
-    if (!validatePreview(plan)) throw new Error('预览结果格式或人数不一致，不能确认导入');
-    state.preview = {year, file, plan};
+    setStatus('正在预览，尚未写入额度…');
+    const plan = await readAnnual(yearPath('preview', period.year), {
+      method:'POST', headers:{'Content-Type':XLSX_TYPE}, body:file
+    });
+    if (!validatePreview(plan) || (plan.year != null && String(plan.year) !== period.year)) {
+      throw new Error('预览结果的账期、格式或人数不一致，不能确认导入');
+    }
+    state.preview = {period, file, plan, token:plan.preview_token, requiresContinue:plan.requires_continue};
     state.ambiguous = false;
     byId('commitStatus').textContent = '';
     renderPreview();
-    setStatus('请核对完整名单后选择是否导入。', false);
-    previewDialog.showModal();
-    byId('cancelPreview').focus();
+    setStatus('请核对账期和完整名单后选择是否导入。');
+    if (loginDialog.open) state.restoreDialog = previewDialog;
+    else previewDialog.showModal();
   } catch (error) {
     if (error.status !== 401) {
       setStatus(error.message || '预览失败', true);
       showErrorDetails(error);
     }
-  } finally { setBusy(false); }
+    if (error.status === 409) loadPage();
+  } finally {
+    setBusy(false);
+    if (previewDialog.open) byId('cancelPreview').focus();
+  }
 });
 function cancelPreview() {
   if (state.busy) return;
   previewDialog.close();
   if (state.ambiguous) {
-    setStatus('提交结果尚未确认。关闭不会撤销可能已经完成的导入；请核对日志或继续确认原预览。', true);
+    setStatus('提交结果尚未确认。关闭不会撤销可能已经完成的导入；请核对日志或从原预览核对提交结果。', true);
   } else {
     state.preview = null;
-    setStatus('本批已作废，未执行导入。', false);
+    setStatus('本批已作废，未执行导入。');
   }
-  setBusy(false);
+  updateControls();
+  if (state.ambiguous) byId('resumeButton').focus();
 }
 byId('cancelPreview').addEventListener('click', cancelPreview);
 previewDialog.addEventListener('cancel', event => { event.preventDefault(); cancelPreview(); });
 byId('resumeButton').addEventListener('click', () => {
-  if (!state.preview) return;
+  if (!state.preview || state.busy) return;
   renderPreview();
   previewDialog.showModal();
-  setBusy(false);
+  updateControls();
   byId('cancelPreview').focus();
 });
+function finishImport(message) {
+  state.ambiguous = false;
+  state.preview = null;
+  previewDialog.close();
+  fileInput.value = '';
+  setStatus(message);
+  loadCurrent();
+}
 byId('confirmPreview').addEventListener('click', async () => {
   if (!state.preview || state.busy) return;
   const current = state.preview;
-  const headers = {
-    'Content-Type':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-    'X-Annual-Preview':current.plan.preview_token
-  };
-  if (current.plan.requires_continue) headers['X-Annual-Continue'] = 'true';
+  const headers = {'Content-Type':XLSX_TYPE, 'X-Annual-Preview':current.token};
+  if (current.requiresContinue) headers['X-Annual-Continue'] = 'true';
   state.committing = true;
   setBusy(true);
   byId('commitStatus').textContent = '正在提交…';
   try {
-    const result = await readJson(await request('commit?year=' + encodeURIComponent(current.year), {method:'POST', headers, body:current.file}));
-    if (!result || typeof result.batch_id !== 'string' || typeof result.duplicate !== 'boolean') {
-      throw new Error('提交响应格式无效，结果尚未确认');
-    }
-    state.ambiguous = false;
-    state.preview = null;
-    previewDialog.close();
-    fileInput.value = '';
-    setStatus((result.duplicate ? '该批次之前已导入：' : '导入成功，批次：') + result.batch_id, false);
-    loadCurrent();
+    const result = await readAnnual(yearPath('commit', current.period.year), {method:'POST', headers, body:current.file});
+    requireReceipt(result, current.period.year);
+    finishImport((result.duplicate ? '该批次之前已导入：' : '导入成功，批次：') + result.batch_id);
   } catch (error) {
     const code = error.detail?.code;
     const conflict = error.status === 409;
@@ -525,14 +876,15 @@ byId('confirmPreview').addEventListener('click', async () => {
       state.preview = null;
       if (previewDialog.open) previewDialog.close();
       setStatus((error.message || '预览已失效') + '。请重新预览；已保留原文件。', true);
+      loadPage();
     } else if (conflict && code === 'annual_continue_required') {
-      current.plan.requires_continue = true;
+      current.requiresContinue = true;
       renderPreview();
       byId('commitStatus').textContent = '有无法匹配的人员。请核对清零范围后选择「仍然导入」。';
-    } else if (conflict || !error.status || error.status >= 500 || (error.status >= 200 && error.status < 300)) {
+    } else if (conflict || uncertainWrite(error)) {
       state.ambiguous = true;
       renderPreview();
-      byId('commitStatus').textContent = '提交结果尚未确认。请核对原批次或重试同一预览；不要更换文件或年度。';
+      byId('commitStatus').textContent = '提交结果尚未确认。请核对原批次或重试同一预览；不要更换文件或账期。';
     } else if (error.status !== 401) {
       byId('commitStatus').textContent = error.message || '提交失败，请核对后重试';
     }
@@ -543,16 +895,11 @@ byId('checkCommit').addEventListener('click', async () => {
   const current = state.preview;
   setBusy(true);
   try {
-    const result = await readJson(await request('commit-status?year=' + encodeURIComponent(current.year), {
-      headers:{'X-Annual-Preview':current.plan.preview_token}
-    }));
-    if (result.state === 'committed' && typeof result.batch_id === 'string') {
-      state.ambiguous = false;
-      state.preview = null;
-      previewDialog.close();
-      fileInput.value = '';
-      setStatus('已确认导入，批次：' + result.batch_id, false);
-      loadCurrent();
+    const result = await readAnnual(yearPath('commit-status', current.period.year), {
+      headers:{'X-Annual-Preview':current.token}
+    });
+    if (result?.state === 'committed' && typeof result.batch_id === 'string' && result.batch_id) {
+      finishImport('已确认导入，批次：' + result.batch_id);
     } else {
       byId('commitStatus').textContent = '尚未确认入账，请稍后核对或重试同一预览。';
     }
@@ -561,10 +908,12 @@ byId('checkCommit').addEventListener('click', async () => {
   } finally { setBusy(false); }
 });
 window.addEventListener('beforeunload', event => {
-  if (state.committing || state.ambiguous) { event.preventDefault(); event.returnValue = ''; }
+  if (state.committing || state.ambiguous || state.adjust?.uncertain || (state.busy && state.adjust?.payload)) {
+    event.preventDefault();
+    event.returnValue = '';
+  }
 });
-yearInput.value = String(new Date().getFullYear());
-if (getAuthPassword()) loadCurrent(); else showLogin();
+if (getAuthPassword()) loadPage(); else showLogin();
 </script>
 </body>
 </html>

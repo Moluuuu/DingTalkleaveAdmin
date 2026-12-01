@@ -1,4 +1,5 @@
 """Annual admin ASGI integration: synthetic workbooks and temporary SQLite only."""
+from datetime import datetime, timezone
 import io
 import socket
 import sqlite3
@@ -37,7 +38,11 @@ def admin(monkeypatch, tmp_path):
     monkeypatch.setenv("LEAVEADMIN_AUTH_PASSWORD", AUTH["X-Auth"])
     monkeypatch.setenv("LEAVEADMIN_ANNUAL_PREVIEW_SECRET", "synthetic-isolated-signing-material-not-admin-password")
     monkeypatch.setenv("LEAVEADMIN_CONSTANTS", str(Path(__file__).parents[1] / "constants.example.yaml"))
-    from leaveadmin import database, main
+    from leaveadmin import annual_round2, database, main
+
+    current_period = annual_round2.current_period
+    fixed_now = datetime(2026, 11, 30, tzinfo=timezone.utc)
+    monkeypatch.setattr(annual_round2, "current_period", lambda now=None: current_period(now or fixed_now))
 
     monkeypatch.setattr(main, "AUTH_PASSWORD", AUTH["X-Auth"])
     path = tmp_path / "annual.db"
@@ -261,6 +266,150 @@ def test_public_snapshot_endpoints_isolate_kinds(admin):
         ]
 
     asyncio.run(verify())
+
+
+@pytest.mark.parametrize(('instant', 'expected'), [
+    (datetime(2028, 2, 29, 15, 59, 59, tzinfo=timezone.utc),
+     {'year': 2027, 'start': '2027-03-01', 'end': '2028-02-29'}),
+    (datetime(2028, 2, 29, 16, 0, 0, tzinfo=timezone.utc),
+     {'year': 2028, 'start': '2028-03-01', 'end': '2029-02-28'}),
+])
+def test_annual_period_uses_shanghai_boundary(instant, expected):
+    from leaveadmin import annual_round2
+
+    assert annual_round2.current_period(instant) == expected
+
+
+def post_adjust(client, *userids, operation='add', days='1.25', request_id=None, year='2026', headers=AUTH, reason='synthetic adjustment'):
+    import uuid
+
+    return client.post(PREFIX + '/adjust', params={'year': year}, headers=headers, json={
+        'userids': list(userids), 'operation': operation, 'days': days, 'reason': reason,
+        'request_id': request_id or str(uuid.uuid4()),
+    })
+
+
+def post_rollback(client, batch, year='2026'):
+    return client.post(PREFIX + '/rollback', headers=AUTH, json={'batch_id': batch, 'year': year})
+
+
+def test_round2_adjust_rollback_preserves_missing_row_and_other_ledgers(admin):
+    client, path = admin
+    with sqlite3.connect(path) as db:
+        db.execute("INSERT INTO leave_balances(userid,name,balance,period,kind) VALUES('004','Untouched',0,'2026','annual')")
+    baseline = ledger(path)
+    people = client.get(PREFIX + '/people', params=[('year', '2026'), ('userid', '001'), ('userid', '004')], headers=AUTH)
+    assert people.status_code == 200, people.text
+    assert {r['userid']: r['balance_units'] for r in people.json()['rows']} == {'001': 0, '004': 0}
+    assert post_adjust(client, '001', headers={}).status_code in (401, 403)
+    assert post_adjust(client, '001', year='2027').status_code == 409
+    request_id = 'e5162faf-62c2-40db-94bf-3ad5d56b1a0d'
+    changed = post_adjust(client, '001', '002', '004', request_id=request_id)
+    assert changed.status_code == 200, changed.text
+    batch = changed.json()['batch_id']
+    assert post_adjust(client, '001', '002', '004', request_id=request_id).json()['batch_id'] == batch
+    assert ('001', '2026', 'annual', 125) in ledger(path)
+    assert ('002', '2026', 'annual', 725) in ledger(path)
+    assert ('004', '2026', 'annual', 125) in ledger(path)
+    for route in ('logs', 'snapshots'):
+        history = client.get(f'{PREFIX}/{route}', headers=AUTH)
+        assert history.status_code == 200, history.text
+        assert any(r['batch_id'] == batch and r['year'] == '2026' for r in history.json()['rows'])
+    restored = post_rollback(client, batch)
+    assert restored.status_code == 200, restored.text
+    assert ledger(path) == baseline
+    logs = read_rows(path, 'SELECT * FROM quota_logs')
+    assert post_rollback(client, batch).status_code == 200
+    assert ledger(path) == baseline and read_rows(path, 'SELECT * FROM quota_logs') == logs
+
+
+def test_round2_rollback_rejects_intervening_aba_for_whole_batch(admin):
+    client, path = admin
+    first = post_adjust(client, '001', '002')
+    assert first.status_code == 200, first.text
+    for operation in ('add', 'subtract'):
+        result = post_adjust(client, '002', operation=operation, days='1')
+        assert result.status_code == 200, result.text
+    before = ledger(path)
+    logs = read_rows(path, 'SELECT * FROM quota_logs')
+    rejected = post_rollback(client, first.json()['batch_id'])
+    assert rejected.status_code == 409, rejected.text
+    assert ledger(path) == before and read_rows(path, 'SELECT * FROM quota_logs') == logs
+
+
+def test_round2_cross_period_import_is_not_redirected_and_rollback_uses_original(admin, monkeypatch):
+    from leaveadmin import annual_round2
+
+    client, path = admin
+    data = workbook(('001', 2))
+    token = preview(client, data)['preview_token']
+    baseline = ledger(path)
+    changed = post_adjust(client, '004')
+    assert changed.status_code == 200, changed.text
+    batch = changed.json()['batch_id']
+    monkeypatch.setattr(annual_round2, 'current_period', lambda: {
+        'year': 2027, 'start': '2027-03-01', 'end': '2028-02-29',
+    })
+    before = ledger(path)
+    assert commit(client, data, token).status_code == 409
+    assert post_adjust(client, '004').status_code == 409
+    assert ledger(path) == before
+    restored = post_rollback(client, batch)
+    assert restored.status_code == 200, restored.text
+    assert ledger(path) == baseline
+
+
+def test_round2_import_rollback_restores_covered_and_cleared_rows(admin):
+    client, path = admin
+    baseline = ledger(path)
+    data = workbook(('001', 1.25), ('002', 2))
+    result = commit(client, data, preview(client, data)['preview_token'])
+    assert result.status_code == 200, result.text
+    batch = result.json()['batch_id']
+    assert ('003', '2026', 'annual', 0) in ledger(path)
+    restored = post_rollback(client, batch)
+    assert restored.status_code == 200, restored.text
+    assert ledger(path) == baseline
+
+
+def test_adjust_rechecks_active_targets_but_honors_completed_receipt(admin):
+    client, path = admin
+    request_id = 'previous-adjustment'
+    original = post_adjust(client, '002', request_id=request_id)
+    assert original.status_code == 200, original.text
+    with sqlite3.connect(path) as db:
+        db.execute('ALTER TABLE employees ADD COLUMN is_disabled INTEGER')
+        db.execute("UPDATE employees SET is_disabled=1 WHERE userid='002'")
+    listed = client.get(PREFIX + '/people', params=YEAR, headers=AUTH)
+    assert listed.status_code == 200 and '002' not in {r['userid'] for r in listed.json()['rows']}
+    before = ledger(path)
+    logs = read_rows(path, 'SELECT * FROM quota_logs')
+    assert post_adjust(client, '001', '002').status_code == 422
+    duplicate = post_adjust(client, '002', request_id=request_id)
+    assert duplicate.status_code == 200 and duplicate.json()['duplicate'] is True
+    assert duplicate.json()['batch_id'] == original.json()['batch_id']
+    assert ledger(path) == before and read_rows(path, 'SELECT * FROM quota_logs') == logs
+
+
+def test_new_adjust_requires_reason_and_allows_zero_only_for_set(admin):
+    client, path = admin
+    before = ledger(path)
+    for kwargs in ({'reason': '  '}, {'operation': 'add', 'days': '0'},
+                   {'operation': 'subtract', 'days': '0'}, {'operation': 'set', 'days': '0', 'reason': ''}):
+        assert post_adjust(client, '002', **kwargs).status_code == 422
+    assert ledger(path) == before and read_rows(path, 'SELECT * FROM quota_logs') == []
+    result = post_adjust(client, '002', operation='set', days='0')
+    assert result.status_code == 200, result.text
+    assert ('002', '2026', 'annual', 0) in ledger(path)
+
+
+def test_round2_adjust_audit_failure_rolls_back_whole_batch(admin):
+    client, path = admin
+    before = ledger(path)
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TRIGGER reject_adjust_audit BEFORE INSERT ON quota_logs BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END")
+    assert post_adjust(client, '001', '002').status_code >= 500
+    assert ledger(path) == before and not read_rows(path, 'SELECT * FROM quota_logs')
 
 
 def test_import_rolls_back_ledger_snapshot_and_log(admin):

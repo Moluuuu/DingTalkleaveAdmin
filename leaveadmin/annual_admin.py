@@ -12,19 +12,18 @@ import hmac
 import io
 import json
 import os
-import math
 import re
 import time
 import uuid
 import zipfile
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from pathlib import Path
 from xml.etree.ElementTree import ParseError
 
 import aiosqlite
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import Response
 from openpyxl import Workbook, load_workbook
 from openpyxl.comments import Comment
@@ -32,39 +31,23 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils.exceptions import InvalidFileException
 from starlette.concurrency import run_in_threadpool
 
-from leaveadmin import database
+from leaveadmin import annual_round2, database
+from leaveadmin.annual_round2 import ACTOR, BATCH_PREFIX, KIND, _amount_units, _canonical, _digest, _fail, _rows, _valid_stored_balance
 from leaveadmin.env import admin_password
 
 
-KIND = "annual"
-ACTOR = "shared_admin"
-SCHEMA = "annual-admin/v1"
-BATCH_PREFIX = "annual-admin-v1:"
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 MAX_EXPANDED_BYTES = 64 * 1024 * 1024
 MAX_ROWS = 100_000
-MAX_EXACT_UNITS = 2**53 - 1
 PREVIEW_LIFETIME = 30 * 60
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 router = APIRouter(prefix="/api/admin/annual")
-
-
-def _fail(status: int, code: str, message: str, **details):
-    raise HTTPException(status_code=status, detail={"code": code, "message": message, **details})
 
 
 def _year(value: str) -> str:
     if not re.fullmatch(r"[0-9]{4}", value) or value == "0000":
         _fail(422, "annual_year_invalid", "年度必须为 YYYY（0001–9999）")
     return value
-
-
-def _canonical(value) -> bytes:
-    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
-
-
-def _digest(value) -> str:
-    return hashlib.sha256(_canonical(value)).hexdigest()
 
 
 def _key() -> bytes:
@@ -135,11 +118,6 @@ async def _connection(*, write: bool = False):
         yield db
 
 
-async def _rows(db, sql: str, params=()) -> list[dict]:
-    async with db.execute(sql, params) as cursor:
-        return [dict(row) for row in await cursor.fetchall()]
-
-
 async def _require_schema(db):
     # Fail closed on an unmigrated database; no public-default fallback for annual data.
     balances = await _rows(db, "PRAGMA table_info(leave_balances)")
@@ -155,6 +133,19 @@ async def _require_schema(db):
         _fail(409, "annual_schema_required", "当前数据库尚不支持隔离的年假账本，请先由主线程核验迁移状态")
 
 
+@asynccontextmanager
+async def _write_transaction():
+    async with _connection(write=True) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            await _require_schema(db)
+            yield db
+            await db.commit()
+        except BaseException:
+            await db.rollback()
+            raise
+
+
 async def _upload(request: Request) -> bytes:
     body = bytearray()
     async for chunk in request.stream():
@@ -164,24 +155,6 @@ async def _upload(request: Request) -> bytes:
     if not body:
         _fail(422, "annual_import_invalid", "请选择非空的 xlsx 文件")
     return bytes(body)
-
-
-def _amount_units(value) -> int:
-    if isinstance(value, bool) or not isinstance(value, (int, float, str, Decimal)):
-        raise ValueError("余额必须为非负数字，最多两位小数")
-    try:
-        amount = Decimal(str(value))
-        if not amount.is_finite() or amount < 0:
-            raise ValueError("余额必须为有限的非负数字")
-        # This is the existing REAL column's exact-integer limit, not a leave policy cap.
-        if amount > Decimal(MAX_EXACT_UNITS) / 100:
-            raise ValueError("余额超出现有数据库的精确存储能力")
-        cents = amount.quantize(Decimal("0.01"))
-        if cents != amount:
-            raise ValueError("余额最多两位小数，不自动舍入")
-        return int(cents * 100)
-    except InvalidOperation as exc:
-        raise ValueError("余额必须为非负数字，最多两位小数") from exc
 
 
 def _parse_workbook(raw: bytes) -> list[dict]:
@@ -249,14 +222,8 @@ def _parse_workbook(raw: bytes) -> list[dict]:
             workbook.close()
 
 
-def _valid_stored_balance(value):
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-        _fail(409, "annual_state_invalid", "既有年假余额无效，需先核对账本")
-    return value
-
-
 async def _plan(db, year: str, entries: list[dict]) -> tuple[dict, list[dict], str]:
-    before = await _rows(db, "SELECT * FROM leave_balances WHERE period=? AND kind=? ORDER BY userid", (year, KIND))
+    before = await annual_round2.balance_rows(db, year)
     old = {row["userid"]: row for row in before}
     for row in before:
         _valid_stored_balance(row["balance"])
@@ -291,8 +258,7 @@ async def _plan(db, year: str, entries: list[dict]) -> tuple[dict, list[dict], s
             "insert_count": len(inserts), "update_count": len(updates), "clear_count": len(clears),
         },
     }
-    # Include the latest annual audit sequence: even an intervening no-effect import
-    # (or balances changing away and back) invalidates an uncommitted old preview.
+    # A same-period receipt invalidates an old preview even if the amounts came back to the same values.
     latest = await _rows(
         db, "SELECT id, batch_id FROM quota_logs WHERE kind=? AND batch_id GLOB ? ORDER BY id DESC LIMIT 1",
         (KIND, f"{BATCH_PREFIX}{year}:*"),
@@ -306,61 +272,100 @@ def _batch_id(claims: dict) -> str:
 
 
 def _read_receipt(row: dict, year: str) -> dict:
+    receipt = annual_round2.read_receipt(row)
+    if receipt is None or receipt["year"] != year or receipt["action"] != "import":
+        annual_round2.audit_invalid()
+    return receipt
+
+
+@router.get("/period")
+async def annual_period():
+    return annual_round2.current_period()
+
+
+def _dept_names(raw, primary: str) -> list[str]:
     try:
-        receipt = json.loads(row["reason"])
-        if receipt["schema"] != SCHEMA or receipt["year"] != year or receipt["batch_id"] != row["batch_id"]:
-            raise ValueError("receipt identity")
-        if not all(key in receipt for key in ("summary", "before", "absent_userids", "actions", "unmatched", "preview_digest")):
-            raise ValueError("receipt fields")
-        return receipt
-    except (ValueError, KeyError, TypeError):
-        _fail(409, "annual_audit_invalid", "年假批次凭据异常，需由主线程核对")
+        names = json.loads(raw or "[]")
+    except (ValueError, TypeError):
+        names = []
+    names = [name for name in names if isinstance(name, str) and name] if isinstance(names, list) else []
+    return names or ([primary] if primary else [])
 
 
 @router.get("/people")
-async def annual_people(year: str):
+async def annual_people(year: str, userid: list[str] | None = Query(default=None)):
     year = _year(year)
     async with _connection() as db:
         await _require_schema(db)
-        rows = await _rows(db, """
-            SELECT e.userid, e.name, b.balance AS balance_units
+        columns = {row["name"] for row in await _rows(db, "PRAGMA table_info(employees)")}
+        dept = "e.dept_name" if "dept_name" in columns else "NULL"
+        depts = "e.dept_names_json" if "dept_names_json" in columns else "NULL"
+        job = "e.job_title" if "job_title" in columns else "NULL"
+        enabled = await annual_round2.enabled_employees_clause(db)
+        rows = await _rows(db, f"""
+            SELECT e.userid, e.name, {dept} AS dept_name, {depts} AS dept_names_json, {job} AS job_title,
+                   b.balance AS balance_units, b.userid IS NOT NULL AS has_balance
             FROM employees e LEFT JOIN leave_balances b
             ON b.userid=e.userid AND b.period=? AND b.kind=?
+            {enabled}
             ORDER BY e.name, e.userid
         """, (year, KIND))
+    if userid is not None:
+        selected = set(userid)
+        rows = [row for row in rows if row["userid"] in selected]
     for row in rows:
-        if row["balance_units"] is not None:
-            _valid_stored_balance(row["balance_units"])
+        row["balance_units"] = _valid_stored_balance(row["balance_units"]) if row.pop("has_balance") else 0
+        row["dept_name"] = row["dept_name"] or ""
+        row["dept_names"] = _dept_names(row.pop("dept_names_json"), row["dept_name"])
+        row["job_title"] = row["job_title"] or ""
         row.update(year=year, kind=KIND)
     return {"rows": rows}
 
 
-async def _annual_history(year: str, *, snapshots: bool) -> dict:
-    year = _year(year)
+async def _annual_history(year: str | None, *, snapshots: bool) -> dict:
+    if year is not None:
+        year = _year(year)
     async with _connection() as db:
-        await _require_schema(db)
-        records = await _rows(db, "SELECT * FROM quota_logs WHERE kind=? AND batch_id GLOB ? ORDER BY id DESC", (KIND, f"{BATCH_PREFIX}{year}:*"))
-    rows = []
-    for record in records:
-        receipt = _read_receipt(record, year)
-        item = {"batch_id": record["batch_id"], "created_at": record["created_at"], "year": year,
-                "kind": KIND, "operator": record["operator"], "summary": receipt["summary"]}
-        if snapshots:
-            item.update(before=receipt["before"], absent_userids=receipt["absent_userids"])
-        else:
-            item.update(actions=receipt["actions"], unmatched=receipt["unmatched"])
-        rows.append(item)
-    return {"rows": rows}
+        await db.execute("BEGIN")
+        try:
+            await _require_schema(db)
+            return await annual_round2.history(db, year, snapshots=snapshots)
+        finally:
+            await db.rollback()
 
 
 @router.get("/logs")
-async def annual_logs(year: str):
+async def annual_logs(year: str | None = None):
     return await _annual_history(year, snapshots=False)
 
 
 @router.get("/snapshots")
-async def annual_snapshots(year: str):
+async def annual_snapshots(year: str | None = None):
     return await _annual_history(year, snapshots=True)
+
+
+@router.post("/adjust")
+async def annual_adjust(request: Request, year: str):
+    year = _year(year)
+    try:
+        payload = json.loads(await request.body(), parse_float=Decimal)
+    except (ValueError, RecursionError):
+        _fail(422, "annual_adjust_invalid", "调整请求必须为有效的 JSON 对象")
+    if not isinstance(payload, dict):
+        _fail(422, "annual_adjust_invalid", "调整请求必须为有效的 JSON 对象")
+    async with _write_transaction() as db:
+        return await annual_round2.adjust(db, year, payload)
+
+
+@router.post("/rollback")
+async def annual_rollback(payload: dict):
+    year = _year(str(payload.get("year", "")))
+    batch_id = payload.get("batch_id")
+    if not isinstance(batch_id, str) or not batch_id:
+        _fail(422, "annual_batch_invalid", "缺少有效的原批次编号")
+    async with _write_transaction() as db:
+        now = datetime.now(timezone.utc).isoformat()
+        return await annual_round2.rollback(db, year, batch_id, now)
 
 
 def _template() -> bytes:
@@ -385,7 +390,7 @@ def _template() -> bytes:
         )
         sheet["B1"].comment = Comment(
             "填写非负天数，最多两位小数（例如 1.25 天）；0 表示零天。\n"
-            "在后台选择导入年度并核对预览：匹配名单内覆盖余额，漏列的同年度已有年假余额清零。",
+            "在后台核对当前账期和导入预览：匹配名单内覆盖余额，漏列的同账期已有年假余额清零。",
             "填写说明",
         )
         stream = io.BytesIO()
@@ -404,6 +409,7 @@ async def annual_template():
 @router.post("/preview")
 async def annual_preview(request: Request, year: str):
     year = _year(year)
+    annual_round2.require_current(year, preview=True)
     raw = await _upload(request)
     entries = await run_in_threadpool(_parse_workbook, raw)
     async with _connection() as db:
@@ -413,6 +419,7 @@ async def annual_preview(request: Request, year: str):
             plan, _, fingerprint = await _plan(db, year, entries)
         finally:
             await db.rollback()
+    annual_round2.require_current(year, preview=True)
     claims = {
         "v": 1, "nonce": uuid.uuid4().hex, "actor": ACTOR, "year": year,
         "file_hash": hashlib.sha256(raw).hexdigest(), "fingerprint": fingerprint,
@@ -455,57 +462,40 @@ async def annual_commit(request: Request, year: str):
         _fail(409, "annual_continue_required", "存在无法匹配人员，必须明确选择仍然导入")
     entries = await run_in_threadpool(_parse_workbook, raw)
     batch_id = _batch_id(claims)
-    async with _connection(write=True) as db:
-        await db.execute("BEGIN IMMEDIATE")
-        try:
-            await _require_schema(db)
-            existing = await _rows(db, "SELECT * FROM quota_logs WHERE batch_id=? AND kind=?", (batch_id, KIND))
-            if existing:
-                if len(existing) != 1:
-                    _fail(409, "annual_audit_invalid", "年假批次凭据重复，需核对")
-                receipt = _read_receipt(existing[0], year)
-                if receipt["preview_digest"] != hashlib.sha256(token.encode("utf-8")).hexdigest():
-                    _fail(409, "annual_preview_mismatch", "预览与已提交批次不一致")
-                # Durable duplicate handling precedes expiry and stale-state checks.
-                await db.rollback()
-                return {"batch_id": batch_id, "duplicate": True, "kind": KIND, "year": year, "summary": receipt["summary"]}
-            age = time.time() - claims["issued_at"]
-            if age < -60 or age > PREVIEW_LIFETIME:
-                _fail(409, "annual_preview_expired", "预览已过期，请重新预览")
-            plan, before, fingerprint = await _plan(db, year, entries)
-            if not hmac.compare_digest(claims["fingerprint"], fingerprint):
-                _fail(409, "annual_preview_stale", "名单、年假余额或批次已经变化，请重新预览")
-            if plan["requires_continue"] and request.headers.get("X-Annual-Continue") != "true":
-                _fail(409, "annual_continue_required", "存在无法匹配人员，必须明确选择仍然导入")
-            now = datetime.now(timezone.utc).isoformat()
-            for item in plan["inserts"]:
-                await db.execute("""
-                    INSERT INTO leave_balances (userid,name,balance,period,month_type,updated_at,created_at,kind)
-                    VALUES (?,?,?,?,NULL,?,?,?)
-                """, (item["userid"], item["name"], item["after_units"], year, now, now, KIND))
-            for item in plan["updates"] + plan["clears"]:
-                await db.execute("""
-                    UPDATE leave_balances SET balance=?, name=?, updated_at=?
-                    WHERE userid=? AND period=? AND kind=?
-                """, (item["after_units"], item["name"], now, item["userid"], year, KIND))
-            receipt = {
-                "schema": SCHEMA, "batch_id": batch_id, "year": year, "kind": KIND,
-                "preview_digest": hashlib.sha256(token.encode("utf-8")).hexdigest(),
-                "file_hash": claims["file_hash"], "fingerprint": fingerprint,
-                "summary": plan["summary"], "before": before,
-                "absent_userids": [item["userid"] for item in plan["inserts"]],
-                "actions": {key: plan[key] for key in ("inserts", "updates", "clears")},
-                "unmatched": plan["unmatched"], "continued": plan["requires_continue"],
-            }
-            # Always write the receipt, including batches with zero balance effects.
-            # It also contains the immutable before-image and detailed batch audit.
-            await db.execute("""
-                INSERT INTO quota_logs
-                (batch_id,userid,name,old_value,new_value,delta,reason,operator,status,error_msg,created_at,kind)
-                VALUES (?,?,?,NULL,NULL,NULL,?,?,?,'',?,?)
-            """, (batch_id, "", "", _canonical(receipt).decode("utf-8"), ACTOR, "success", now, KIND))
-            await db.commit()
-        except BaseException:
-            await db.rollback()
-            raise
+    async with _write_transaction() as db:
+        existing = await _rows(db, "SELECT * FROM quota_logs WHERE batch_id=? AND kind=?", (batch_id, KIND))
+        token_digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        if existing:
+            if len(existing) != 1:
+                annual_round2.audit_invalid()
+            receipt = _read_receipt(existing[0], year)
+            if not hmac.compare_digest(receipt["preview_digest"], token_digest):
+                _fail(409, "annual_preview_mismatch", "预览与已提交批次不一致")
+            # Only a new write must target the current period; durable retries still resolve by original year.
+            return {"batch_id": batch_id, "duplicate": True, "kind": KIND, "year": year, "summary": receipt["summary"]}
+        annual_round2.require_current(year, preview=True)
+        age = time.time() - claims["issued_at"]
+        if age < -60 or age > PREVIEW_LIFETIME:
+            _fail(409, "annual_preview_expired", "预览已过期，请重新预览")
+        plan, stored, fingerprint = await _plan(db, year, entries)
+        if not hmac.compare_digest(claims["fingerprint"], fingerprint):
+            _fail(409, "annual_preview_stale", "名单、年假余额或批次已经变化，请重新预览")
+        if plan["requires_continue"] and request.headers.get("X-Annual-Continue") != "true":
+            _fail(409, "annual_continue_required", "存在无法匹配人员，必须明确选择仍然导入")
+        now = datetime.now(timezone.utc).isoformat()
+        previous = {row["userid"]: row for row in stored}
+        actions = {key: plan[key] for key in ("inserts", "updates", "clears")}
+        before, after = {}, {}
+        for items in actions.values():
+            for item in items:
+                uid = item["userid"]
+                before[uid] = previous.get(uid)
+                after[uid] = annual_round2.new_image(year, uid, item["name"], item["after_units"], now, before[uid])
+        written = await annual_round2.apply_images(db, year, before, after)
+        # Even an empty matched batch has a durable import status.
+        await annual_round2.save_receipt(db, batch_id=batch_id, year=year, now=now, action="import", before=before, after=written,
+                                         summary=plan["summary"], preview_digest=token_digest, file_hash=claims["file_hash"],
+                                         fingerprint=fingerprint, actions=actions, unmatched=plan["unmatched"],
+                                         continued=plan["requires_continue"])
+        annual_round2.require_current(year, preview=True)
     return {"batch_id": batch_id, "duplicate": False, "kind": KIND, "year": year, "summary": plan["summary"]}
