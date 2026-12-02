@@ -1541,8 +1541,10 @@ def _special_cancellation_refund_period(leave_period, approval_period, current_p
     if (not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", approval_period)
             or not leave_period <= approval_period <= current_period):
         raise ValueError('销假审批月份无效')
+    if _is_special_leave_window(leave_period, approval_period):
+        return approval_period
     period = leave_period
-    while period < approval_period and _is_special_leave_window(leave_period, _add_month(period)):
+    while _is_special_leave_window(leave_period, _add_month(period)):
         period = _add_month(period)
     return period
 
