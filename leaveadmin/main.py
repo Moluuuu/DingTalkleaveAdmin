@@ -43,6 +43,10 @@ import uuid
 
 from leaveadmin.contact_event_receiver import CONTACT_EVENT_PATH, router as contact_event_router
 from leaveadmin.annual_admin import router as annual_admin_router
+from leaveadmin.holiday_api import (
+    enabled as holiday_api_enabled, initialize as initialize_holiday_api,
+    router as holiday_api_router,
+)
 load_dotenv()
 PROJECT_ROOT = project_root()
 # 代码随发布目录切换，运行数据仍由 LEAVEADMIN_HOME 定位。
@@ -52,6 +56,9 @@ RUNNER_SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "run_dingpa
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
+    if holiday_api_enabled():
+        # Schema creation stays off the request path: a receipt read never writes.
+        await asyncio.to_thread(initialize_holiday_api)
     n = await cleanup_expired_snapshots()
     print(f"[App] 公休余额管理后台启动完成,清理过期快照{n}条")
     yield
@@ -60,6 +67,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="公休余额管理后台", version="1.0.0", lifespan=lifespan)
 app.include_router(contact_event_router)
 app.include_router(annual_admin_router)
+app.include_router(holiday_api_router)
 
 app.add_middleware(
     CORSMiddleware,

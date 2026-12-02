@@ -10,9 +10,11 @@ import sqlite3
 import subprocess
 import sys
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timezone
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.date import DateTrigger
+from leaveadmin import holiday_schedule
 from leaveadmin.env import load_dotenv, project_root, admin_password
 
 # 确保print立即输出到日志
@@ -159,11 +161,13 @@ _job_fingerprints = {}
 async def reload_jobs(scheduler):
     """重新加载任务:对比内存中已注册任务与数据库,新增/修改的重新注册,删除的移除"""
     try:
-        tasks = get_tasks()
+        tasks = await asyncio.to_thread(get_tasks)
         db_ids = {str(t["id"]) for t in tasks}
         existing_jobs = {j.id for j in scheduler.get_jobs()}
         # 移除已删除/禁用的任务
         for jid in existing_jobs - db_ids:
+            if jid.startswith(holiday_schedule.JOB_PREFIX):
+                continue  # holiday one-shot jobs are owned by reload_holiday_jobs
             scheduler.remove_job(jid)
             _job_fingerprints.pop(jid, None)
             print(f"[Scheduler] 已移除任务 id={jid}")
@@ -194,10 +198,59 @@ async def reload_jobs(scheduler):
         print(f"[Scheduler] reload异常: {e}")
         return -1
 
+_missed_logged: set[str] = set()
+
+
+async def _run_holiday_job(job_id):
+    """Fire one arranged freeze. The ledger decides; a stale job does nothing."""
+    now = datetime.now(timezone.utc)
+    try:
+        steps = await asyncio.to_thread(holiday_schedule.plan_from_db, DB_PATH, now=now)
+    except Exception as exc:
+        print(f"[Scheduler] 调休计划读取失败: {exc}")
+        return
+    due = [step for step in steps
+           if step.kind == "freeze" and holiday_schedule.job_id(step.cutoff) == job_id]
+    if not due:
+        return
+    try:
+        await asyncio.to_thread(holiday_schedule.execute_from_db, DB_PATH, due, seen=_missed_logged)
+    except Exception as exc:
+        print(f"[Scheduler] 调休冻结执行失败: {exc}")
+
+
+async def reload_holiday_jobs(scheduler, *, now=None):
+    """Arrange one-shot freeze jobs from registered rules; never act on a poll."""
+    if not holiday_schedule.enabled():
+        dropped = holiday_schedule.drop_jobs(scheduler)
+        if dropped:
+            print(f"[Scheduler] 调休调度关闭,移除{dropped}个待触发任务")
+        return 0
+    now = now or datetime.now(timezone.utc)
+    try:
+        steps = await asyncio.to_thread(holiday_schedule.plan_from_db, DB_PATH, now=now)
+    except Exception as exc:
+        print(f"[Scheduler] 调休计划读取失败: {exc}")
+        return -1
+    wanted, immediate = holiday_schedule.wanted_jobs(steps, now=now)
+    holiday_schedule.drop_jobs(scheduler, keep=frozenset(wanted))
+    for jid, run_at in wanted.items():
+        if scheduler.get_job(jid) is not None:
+            continue  # keep the one-shot already arranged for this cutoff
+        scheduler.add_job(_run_holiday_job, DateTrigger(run_date=run_at), args=[jid], id=jid,
+                          name=jid, replace_existing=True, misfire_grace_time=None)
+    if immediate:
+        try:
+            await asyncio.to_thread(holiday_schedule.execute_from_db, DB_PATH, immediate,
+                                    seen=_missed_logged)
+        except Exception as exc:
+            print(f"[Scheduler] 调休即时执行失败: {exc}")
+    return len(wanted)
 
 async def main():
     scheduler = AsyncIOScheduler()
     count = await reload_jobs(scheduler)
+    await reload_holiday_jobs(scheduler)
     scheduler.start()
     print(f"[Scheduler] 启动完成,共{count}个任务")
 
@@ -206,6 +259,7 @@ async def main():
         while True:
             await asyncio.sleep(30)
             await reload_jobs(scheduler)
+            await reload_holiday_jobs(scheduler)
     except (KeyboardInterrupt, SystemExit):
         scheduler.shutdown()
 
