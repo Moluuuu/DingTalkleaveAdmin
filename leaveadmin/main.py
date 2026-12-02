@@ -528,6 +528,7 @@ class CancellationRefundRequest(BaseModel):
     ref_id: str
     period: str
     cancellation_id: str
+    approval_period: str | None = None
 
 
 @app.post('/api/leave/refund-cancelled')
@@ -552,13 +553,13 @@ async def api_refund_cancelled(req: CancellationRefundRequest, request: Request)
         if reservation is not None:
             result = await cancel_future_reservation(
                 req.ref_id, 'OA整单撤销返还:' + req.cancellation_id, userid=req.userid,
-                cancellation_period=req.period, cancellation_days=req.days)
+                cancellation_period=req.period, cancellation_days=req.days, approval_period=req.approval_period)
             if result is None:
                 raise ValueError('原预占记录发生变化，未退款')
         else:
             result = await refund_leave_balance(
                 req.userid, req.days, 'OA整单撤销返还:' + req.cancellation_id, req.ref_id,
-                period=req.period, expected_period=req.period)
+                period=req.period, expected_period=req.period, approval_period=req.approval_period)
     except ValueError as exc:
         return {'code': 409, 'data': {'ok': False, 'message': str(exc)}}
     return {'code': 200 if result.get('ok') else 409, 'data': result}

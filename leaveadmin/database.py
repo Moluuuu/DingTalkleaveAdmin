@@ -6,6 +6,7 @@ import aiosqlite
 import json
 import math
 import os
+import re
 import time
 import uuid
 from datetime import datetime, timedelta
@@ -1530,6 +1531,22 @@ def _special_month_index(month: int, special_months):
     return index
 
 
+def _special_cancellation_refund_period(leave_period, approval_period, current_period):
+    if approval_period is None:
+        return None
+    if not leave_period or not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", leave_period):
+        raise ValueError('原休假月份无效')
+    if not _is_special_leave_window(leave_period, leave_period):
+        return None
+    if (not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", approval_period)
+            or not leave_period <= approval_period <= current_period):
+        raise ValueError('销假审批月份无效')
+    period = leave_period
+    while period < approval_period and _is_special_leave_window(leave_period, _add_month(period)):
+        period = _add_month(period)
+    return period
+
+
 def _is_special_leave_window(current_period: str, target_period: str, special_months=None) -> bool:
     if special_months is None:
         import yaml
@@ -1669,7 +1686,8 @@ async def create_future_reservation(userid: str, name: str, days: float, leave_s
 
 
 async def cancel_future_reservation(ref_id: str, reason: str = "", *, expected_status: str = None, userid: str = None,
-                                    cancellation_period: str = None, cancellation_days: float = None):
+                                    cancellation_period: str = None, cancellation_days: float = None,
+                                    approval_period: str = None):
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("BEGIN IMMEDIATE")
         db.row_factory = aiosqlite.Row
@@ -1682,14 +1700,10 @@ async def cancel_future_reservation(ref_id: str, reason: str = "", *, expected_s
             return {"ok": False, "message": "预占人员与请求不一致"}
         status = existing["status"]
         current_period = _current_period()
-        special_cross_period = False
+        refund_period = _special_cancellation_refund_period(cancellation_period, approval_period, current_period)
         if cancellation_period is not None:
-            if cancellation_period != current_period:
-                try:
-                    special_cross_period = _is_special_leave_window(current_period, cancellation_period)
-                except (IndexError, ValueError):
-                    pass
-            if ((cancellation_period != current_period and not special_cross_period)
+            same_pool = _is_special_leave_window(current_period, cancellation_period)
+            if ((cancellation_period != current_period and refund_period is None and not same_pool)
                     or existing['target_period'] != cancellation_period
                     or cancellation_days is None or not math.isfinite(cancellation_days)
                     or cancellation_days <= 0 or existing['days'] != cancellation_days):
@@ -1729,7 +1743,8 @@ async def cancel_future_reservation(ref_id: str, reason: str = "", *, expected_s
             )
             if await cursor.fetchone():
                 return {"ok": False, "message": "预占已有退款流水但状态未取消，需核对后处理"}
-            period = current_period if special_cross_period else existing["target_period"]
+            period = refund_period or (current_period if cancellation_period is not None and same_pool
+                                       else existing["target_period"])
             kind_sql, kind_params = await _leave_balance_kind_clause(db)
             cursor = await db.execute(
                 "SELECT balance, name FROM leave_balances WHERE userid=? AND period=?" + kind_sql,
@@ -1988,7 +2003,8 @@ async def deduct_leave_balance(userid: str, days: float, reason: str, ref_id: st
 
 async def refund_leave_balance(userid: str, days: float, reason: str, ref_id: str = "", period: str = None,
                                *, terminal_application_id: str = None, terminal_leave_period: str = None,
-                               confirmed_cancellation: tuple = None, expected_period: str = None):
+                               confirmed_cancellation: tuple = None, expected_period: str = None,
+                               approval_period: str = None):
     """原扣检查、退款上限、余额与流水共用写事务。终态释放同时锁住假勤发送检查。"""
     if not math.isfinite(days) or days <= 0:
         return {"ok": False, "message": "返还额度必须是大于0的有效数值", "balance": None}
@@ -2004,11 +2020,14 @@ async def refund_leave_balance(userid: str, days: float, reason: str, ref_id: st
             # Employee cancellation owns attendance evidence; Admin still owns the refund ledger.
             if not ref_id:
                 raise ValueError('仅允许当月整单公休返还')
-            if expected_period != _current_period():
-                # 特殊期共用一个额度池：跨月撤销退到池的当前月行，而不是原扣月份行。
-                if not _is_special_leave_window(_current_period(), expected_period):
+            current_period = _current_period()
+            refund_period = _special_cancellation_refund_period(expected_period, approval_period, current_period)
+            if refund_period is not None:
+                period = refund_period
+            elif expected_period != current_period:
+                if not _is_special_leave_window(current_period, expected_period):
                     raise ValueError('仅允许当月整单公休返还')
-                period = _current_period()
+                period = current_period
             elif period != expected_period:
                 raise ValueError('仅允许当月整单公休返还')
             cursor = await db.execute('SELECT 1 FROM future_leave_reservations WHERE TRIM(ref_id)=?', (ref_id,))
