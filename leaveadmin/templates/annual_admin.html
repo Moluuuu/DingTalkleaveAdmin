@@ -37,6 +37,9 @@ th, td { padding:10px 12px; text-align:left; border-bottom:1px solid var(--c-bor
 th { background:var(--c-bg); color:var(--c-heading); font-weight:600; }
 .num, .nowrap { white-space:nowrap; }
 .num { text-align:right; font-variant-numeric:tabular-nums; }
+.balance-link { padding:2px 4px; border:0; background:transparent; color:var(--c-primary, #1751a6); text-decoration:underline; cursor:pointer; }
+.balance-increase { color:#067647; }
+.balance-decrease { color:#b42318; }
 pre { margin:8px 0; font:12px/1.5 ui-monospace,monospace; white-space:pre-wrap; overflow-wrap:anywhere; }
 details summary { cursor:pointer; color:var(--c-primary); }
 dialog { border:0; border-radius:12px; padding:0; color:var(--c-body); box-shadow:0 20px 25px -5px rgb(0 0 0 / .15); }
@@ -150,6 +153,17 @@ dialog::backdrop { background:rgb(15 23 42 / .38); }
     <div class="table-wrap"><table id="recordsTable"><thead id="tableHead"></thead><tbody id="tableBody"></tbody></table></div>
   </section>
 </main>
+<dialog id="balanceDialog" class="preview" aria-labelledby="balanceTitle">
+  <div class="preview-content">
+    <h2 id="balanceTitle">年假额度变化明细</h2>
+    <p id="balanceMeta" class="hint"></p>
+    <p id="balanceStatus" class="status" role="status"></p>
+    <div id="balanceTableWrap" class="table-wrap" hidden>
+      <table><thead><tr><th scope="col">时间</th><th scope="col">类型</th><th scope="col" class="num">变化</th><th scope="col" class="num">余额</th><th scope="col">原因</th></tr></thead><tbody id="balanceRows"></tbody></table>
+    </div>
+  </div>
+  <form method="dialog" class="preview-actions"><button type="submit" autofocus>关闭</button></form>
+</dialog>
 <dialog id="loginDialog" class="login" aria-labelledby="loginTitle">
   <form id="loginForm">
     <h2 id="loginTitle">年假余额管理后台</h2>
@@ -225,6 +239,7 @@ function getAuthPassword() {
 }
 function showLogin() {
   if (loginDialog.open) return;
+  if (balanceDialog.open) balanceDialog.close();
   state.restoreDialog = [previewDialog, adjustDialog].find(dialog => dialog.open) || null;
   state.restoreDialog?.close();
   loginDialog.showModal();
@@ -338,6 +353,48 @@ function cell(row, value, className) {
   td.textContent = value === null || value === undefined ? '—' : String(value);
   row.appendChild(td);
   return td;
+}
+
+const balanceDialog = byId('balanceDialog');
+const balanceTime = new Intl.DateTimeFormat('zh-CN', {
+  timeZone:'Asia/Shanghai', dateStyle:'short', timeStyle:'short', hourCycle:'h23'
+});
+let balanceRequest = 0;
+async function showBalanceHistory(item) {
+  const period = state.period;
+  const requestId = ++balanceRequest;
+  const rows = byId('balanceRows');
+  const status = byId('balanceStatus');
+  const wrap = byId('balanceTableWrap');
+  const meta = byId('balanceMeta');
+  byId('balanceTitle').textContent = (item.name || item.userid) + ' 的年假额度变化明细';
+  meta.textContent = periodRange(period) + ' · LA 管理账本';
+  rows.replaceChildren();
+  wrap.hidden = true;
+  status.textContent = '加载中…';
+  balanceDialog.showModal();
+  try {
+    const data = await readAnnual(yearPath('balance-history', period.year) + '&userid=' + encodeURIComponent(item.userid));
+    if (requestId !== balanceRequest || !balanceDialog.open) return;
+    meta.textContent += ' · 当前余额 ' + formatUnits(data.balance_units);
+    const labels = {import:'额度导入', adjust:'后台调整', rollback:'批次回滚', ...annualLedgerLabels};
+    for (const event of data.rows) {
+      const row = rows.insertRow();
+      cell(row, balanceTime.format(new Date(event.created_at)));
+      cell(row, labels[event.action]);
+      const delta = event.delta_units;
+      const amount = cell(row, (delta > 0 ? '+' : '') + formatUnits(delta), 'num');
+      if (delta) amount.classList.add(delta > 0 ? 'balance-increase' : 'balance-decrease');
+      cell(row, formatUnits(event.before_units) + ' → ' + formatUnits(event.after_units), 'num');
+      cell(row, event.reason || '—');
+    }
+    wrap.hidden = data.rows.length === 0;
+    status.textContent = [wrap.hidden ? '暂无可核对的年假额度变化记录。' : '',
+      data.incomplete ? '本账期有历史批次缺少可核对的变更前后值。' : '',
+      '此处显示 LA 管理账本的变动。EI 年假申请用量请在员工端查看。'].filter(Boolean).join(' ');
+  } catch (error) {
+    if (requestId === balanceRequest && balanceDialog.open) status.textContent = error.message || '额度明细查询失败';
+  }
 }
 function headingRow(labels) {
   const row = document.createElement('tr');
@@ -465,7 +522,13 @@ function renderPeople() {
     cell(row, item.name || item.userid).title = item.userid;
     cell(row, departments(item).join('、') || '—');
     cell(row, item.job_title || '—');
-    cell(row, formatUnits(item.balance_units ?? 0), 'num');
+    const balance = document.createElement('button');
+    balance.type = 'button';
+    balance.className = 'balance-link';
+    balance.textContent = formatUnits(item.balance_units ?? 0);
+    balance.setAttribute('aria-label', '查看 ' + (item.name || item.userid) + ' 的年假额度变化明细，余额 ' + balance.textContent);
+    balance.addEventListener('click', () => showBalanceHistory(item));
+    cell(row, '', 'num').appendChild(balance);
     body.appendChild(row);
   });
   byId('tableBody').replaceChildren(body);
@@ -482,7 +545,9 @@ byId('clearSelection').addEventListener('click', () => {
   updateSelection();
   (byId('checkAllPeople')?.disabled ? byId('peopleSearch') : byId('checkAllPeople'))?.focus();
 });
+const annualLedgerLabels = {reserve:'年假申请预占', settle:'年假审批结算', release:'年假预占释放', refund:'年假取消返还'};
 function historySummary(item) {
+  if (Object.hasOwn(annualLedgerLabels, item.action)) return annualLedgerLabels[item.action];
   const summary = item.summary || {};
   if (item.action === 'rollback') return '回滚原批次：' + (item.source_batch_id || '—');
   if (Number.isInteger(summary.input_count)) {

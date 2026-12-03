@@ -21,7 +21,15 @@ LEGACY_SCHEMA = "annual-admin/v1"
 RECEIPT_SCHEMA = "annual-admin/v2"
 MAX_EXACT_UNITS = 2**53 - 1
 IMAGE_COLUMNS = ("userid", "name", "balance", "period", "month_type", "updated_at", "created_at", "kind")
-_BATCH = re.compile(re.escape(BATCH_PREFIX) + r"([0-9]{4}):(?:[0-9a-f]{32}|(adjust|rollback):[0-9a-f]{64})")
+_BUSINESS_TRANSITIONS = {
+    "reserve": (None, "reserved"),
+    "settle": ("reserved", "settled"),
+    "release": ("reserved", "released"),
+    "refund": ("settled", "refunded"),
+}
+_BUSINESS_ACTOR = "annual_ledger"
+_BATCH = re.compile(re.escape(BATCH_PREFIX) +
+                    r"([0-9]{4}):(?:[0-9a-f]{32}|(adjust|rollback|ledger-(?:reserve|settle|release|refund)):[0-9a-f]{64})")
 
 
 def _fail(status: int, code: str, message: str, **details):
@@ -97,6 +105,13 @@ async def balance_rows(db, year: str) -> list[dict]:
     return await _rows(db, f"SELECT {columns} FROM leave_balances WHERE period=? AND kind=? ORDER BY userid", (year, KIND))
 
 
+async def balance_row(db, year: str, userid: str) -> dict | None:
+    columns = ", ".join(IMAGE_COLUMNS)
+    rows = await _rows(db, f"SELECT {columns} FROM leave_balances WHERE userid=? AND period=? AND kind=?",
+                       (userid, year, KIND))
+    return rows[0] if rows else None
+
+
 def new_image(year: str, userid: str, name: str, units: int, now: str, before: dict | None) -> dict:
     return dict(userid=userid, name=name, balance=units, period=year, kind=KIND, updated_at=now,
                 month_type=before["month_type"] if before else None, created_at=before["created_at"] if before else now)
@@ -122,8 +137,12 @@ async def apply_images(db, year: str, before: dict, after: dict) -> dict:
         await db.executemany("DELETE FROM leave_balances WHERE userid=? AND period=? AND kind=?", deletes)
     if not after:
         return {}
-    live = {row["userid"]: row for row in await balance_rows(db, year)}
-    written = {uid: live.get(uid) for uid in after}
+    if len(after) == 1:
+        uid = next(iter(after))
+        written = {uid: await balance_row(db, year, uid)}
+    else:
+        live = {row["userid"]: row for row in await balance_rows(db, year)}
+        written = {uid: live.get(uid) for uid in after}
     if written != after:
         _fail(409, "annual_state_invalid", "年假余额写入结果与计划不一致，整批未保存")
     return written
@@ -137,24 +156,28 @@ def _rollback_id(year: str, source_batch_id: str) -> str:
     return f"{BATCH_PREFIX}{year}:rollback:{_digest(source_batch_id)}"
 
 
+def _business_batch_id(year: str, action: str, request_id: str) -> str:
+    return f"{BATCH_PREFIX}{year}:ledger-{action}:{_digest(request_id)}"
+
+
 async def save_receipt(db, *, batch_id: str, year: str, now: str, action: str,
-                       before: dict, after: dict, summary: dict, **metadata):
+                       before: dict, after: dict, summary: dict, operator: str = ACTOR, **metadata):
     if before.keys() != after.keys() or not _images_valid(before, year) or not _images_valid(after, year):
         _fail(409, "annual_state_invalid", "不能核验年假账本的完整行，整批未保存")
     receipt = dict(schema=RECEIPT_SCHEMA, kind=KIND, batch_id=batch_id, year=year, action=action,
-                   operator=ACTOR, created_at=now, before=before, after=after, summary=summary, **metadata)
+                   operator=operator, created_at=now, before=before, after=after, summary=summary, **metadata)
     receipt["receipt_digest"] = _digest(receipt)
     await db.execute("""INSERT INTO quota_logs
         (batch_id,userid,name,old_value,new_value,delta,reason,operator,status,error_msg,created_at,kind)
         VALUES (?, '', '', NULL, NULL, NULL, ?, ?, 'success', '', ?, ?)""",
-        (batch_id, _canonical(receipt).decode("utf-8"), ACTOR, now, KIND))
+        (batch_id, _canonical(receipt).decode("utf-8"), operator, now, KIND))
 
 
 def _batch_scope(batch_id) -> tuple[str | None, str | None]:
     match = _BATCH.fullmatch(batch_id) if isinstance(batch_id, str) else None
     if match is None or match[1] == "0000":
         return None, None
-    return match[1], match[2] or "import"
+    return match[1], (match[2] or "import").removeprefix("ledger-")
 
 
 def _images_valid(images: dict, year: str) -> bool:
@@ -196,9 +219,115 @@ def read_receipt(record: dict) -> dict | None:
             return None
         if action == "rollback" and record["batch_id"] != _rollback_id(year, receipt["source_batch_id"]):
             return None
+        if action in _BUSINESS_TRANSITIONS and not _valid_business_receipt(receipt):
+            return None
         return receipt
     except (ValueError, KeyError, TypeError, OverflowError, RecursionError):
         return None
+
+
+def valid_ledger_id(value) -> bool:
+    return isinstance(value, str) and 0 < len(value) <= 128 and value == value.strip()
+
+
+def _exact_balance(value) -> bool:
+    return _is_balance(value) and 0 <= value <= MAX_EXACT_UNITS and int(value) == value
+
+
+def _business_delta(action: str, units: int) -> int:
+    return {"reserve": -units, "settle": 0, "release": units, "refund": units}[action]
+
+
+def _valid_business_receipt(receipt: dict) -> bool:
+    action = receipt["action"]
+    request_id, userid, units = (receipt[key] for key in ("request_id", "userid", "amount_units"))
+    if (receipt["operator"] != _BUSINESS_ACTOR or receipt["state"] != _BUSINESS_TRANSITIONS[action][1]
+            or not valid_ledger_id(request_id) or not valid_ledger_id(userid)
+            or type(units) is not int or not 0 < units <= MAX_EXACT_UNITS
+            or receipt["batch_id"] != _business_batch_id(receipt["year"], action, request_id)
+            or receipt["before"].keys() != {userid}):
+        return False
+    before, after = receipt["before"][userid], receipt["after"][userid]
+    return (before is not None and after is not None
+            and _exact_balance(before["balance"]) and _exact_balance(after["balance"])
+            and after["balance"] - before["balance"] == _business_delta(action, units)
+            and (action != "settle" or after == before))
+
+
+def _ledger_invalid():
+    _fail(500, "annual_ledger_invalid", "年假账本凭据或余额待核对")
+
+
+async def business_request(db, request_id: str) -> dict | None:
+    # Search across periods: a request ID cannot be reused after rollover.
+    rows = await _rows(db, """SELECT * FROM quota_logs
+        WHERE kind=? AND batch_id GLOB ? ORDER BY id""",
+        (KIND, _business_batch_id("????", "*", request_id)))
+    previous = None
+    for row in rows:
+        receipt = read_receipt(row)
+        if receipt is None or receipt["action"] not in _BUSINESS_TRANSITIONS:
+            _ledger_invalid()
+        source, state = _BUSINESS_TRANSITIONS[receipt["action"]]
+        identity = dict(request_id=receipt["request_id"], userid=receipt["userid"],
+                        period=receipt["year"], amount_units=receipt["amount_units"])
+        if previous is None:
+            if source is not None or identity["request_id"] != request_id:
+                _ledger_invalid()
+        elif source != previous["state"] or any(previous[key] != value for key, value in identity.items()):
+            _ledger_invalid()
+        previous = {**identity, "state": state}
+    return previous
+
+
+async def business_transition(db, action: str, identity: dict) -> dict:
+    request_id, userid, year, units = (identity[key] for key in ("request_id", "userid", "period", "amount_units"))
+    previous = await business_request(db, request_id)
+    source, target = _BUSINESS_TRANSITIONS[action]
+    if previous is not None:
+        if any(previous[key] != value for key, value in identity.items()):
+            _fail(409, "idempotency_conflict", "申请编号已绑定其他年假账本参数")
+        state = previous["state"]
+        if action == "reserve" or state == target or (action == "settle" and state == "refunded"):
+            return previous
+        if state != source:
+            _fail(409, "invalid_transition", "原申请状态不允许此操作")
+    elif action != "reserve":
+        _fail(404, "reservation_not_found", "未找到原年假预占")
+
+    if action == "reserve":
+        _require_open_ledger_period(year)
+        employees = await _rows(db, "SELECT 1 FROM employees WHERE userid=? AND COALESCE(is_disabled, 0)=0",
+                                (userid,))
+        if not employees:
+            _fail(409, "insufficient_balance", "员工没有可用年假余额")
+    image = await balance_row(db, year, userid)
+    if image is None and action == "reserve":
+        _fail(409, "insufficient_balance", "员工没有可用年假余额")
+    if image is None or not _exact_balance(image["balance"]):
+        _ledger_invalid()
+    new_units = int(image["balance"]) + _business_delta(action, units)
+    if new_units < 0:
+        _fail(409, "insufficient_balance", "员工没有足额可用年假余额")
+    if new_units > MAX_EXACT_UNITS:
+        _ledger_invalid()
+
+    now = datetime.now(timezone.utc).isoformat()
+    before = {userid: image}
+    after = before
+    if action != "settle":
+        after = await apply_images(db, year, before, {userid: {**image, "balance": new_units, "updated_at": now}})
+    await save_receipt(db, batch_id=_business_batch_id(year, action, request_id), year=year, now=now,
+                       action=action, before=before, after=after, summary={}, operator=_BUSINESS_ACTOR,
+                       request_id=request_id, userid=userid, amount_units=units, state=target)
+    if action == "reserve":
+        _require_open_ledger_period(year)
+    return {**identity, "state": target}
+
+
+def _require_open_ledger_period(year: str):
+    if year != f"{current_period()['year']:04d}":
+        _fail(409, "window_closed", "申请所属年假账期未开放")
 
 
 def audit_invalid():
@@ -212,6 +341,32 @@ async def _audit(db):
              read_receipt(record) if counts[record["batch_id"]] == 1 else None) for record in records]
 
 
+async def employee_balance_history(db, year: str, userid: str) -> dict:
+    current = await _rows(db, "SELECT balance FROM leave_balances WHERE userid=? AND period=? AND kind=?",
+                          (userid, year, KIND))
+    rows = []
+    incomplete = False
+    for record, origin, receipt in await _audit(db):
+        if origin != year:
+            continue
+        if receipt is None or receipt["schema"] == LEGACY_SCHEMA:
+            incomplete = True
+            continue
+        if userid not in receipt["before"]:
+            continue
+        before, after = receipt["before"][userid], receipt["after"][userid]
+        before_units = before["balance"] if before is not None else None
+        after_units = after["balance"] if after is not None else None
+        if before_units == after_units:
+            continue
+        action = receipt["action"]
+        rows.append(dict(created_at=record["created_at"], action=action,
+                         reason=receipt.get("reason", "") if action == "adjust" else "",
+                         before_units=before_units, after_units=after_units,
+                         delta_units=(after_units or 0) - (before_units or 0)))
+    return dict(year=year, kind=KIND, balance_units=current[0]["balance"] if current else None,
+                rows=rows, incomplete=incomplete)
+
 _LEGACY = ("annual_rollback_legacy", "首版导入没有可核验的完整写后行，不能安全回滚")
 _UNVERIFIED = ("annual_audit_invalid", "存在不能核验的年假批次，不能安全回滚")
 _CONFLICT = ("annual_rollback_conflict", "原批次人员之后有年假变更或当前账本与写后记录不符，整批不能回滚")
@@ -222,6 +377,8 @@ def _rollback_issue(receipt: dict, live: dict, later_userids: set, unverified: b
         return _LEGACY
     if receipt["action"] == "rollback":
         return ("annual_rollback_unsupported", "回滚记录不支持再次回滚")
+    if receipt["action"] in _BUSINESS_TRANSITIONS:
+        return ("annual_rollback_unsupported", "年假申请流水需按原单处理")
     after = receipt["after"]
     if not after:
         return ("annual_rollback_empty", "原批次未涉及任何余额行")
@@ -255,12 +412,14 @@ async def history(db, year: str | None, *, snapshots: bool) -> dict:
         else:
             # The first version imported by calendar year, not the March accounting period.
             dates = {"start": f"{origin}-01-01", "end": f"{origin}-12-31"}
+        if snapshots and _batch_scope(record["batch_id"])[1] in _BUSINESS_TRANSITIONS:
+            continue
         item = dict(year=origin, **dates, kind=KIND, batch_id=record["batch_id"],
                     operator=record["operator"], created_at=record["created_at"], rollbackable=issue is None,
                     rollback_reason=issue[1] if issue else "")
         if receipt is not None:
             item.update(action=receipt["action"], summary=receipt["summary"])
-            for key in ("operation", "reason", "source_batch_id", "days_units"):
+            for key in ("operation", "reason", "source_batch_id", "days_units", "request_id"):
                 if key in receipt:
                     item[key] = receipt[key]
             if snapshots:
@@ -356,7 +515,8 @@ async def rollback(db, year: str, batch_id: str, now: str) -> dict:
     record, _, receipt = source
     if receipt is None:
         audit_invalid()
-    if receipt["schema"] == LEGACY_SCHEMA or receipt["action"] == "rollback" or not receipt["after"]:
+    if (receipt["schema"] == LEGACY_SCHEMA or receipt["action"] in {"rollback", *_BUSINESS_TRANSITIONS}
+            or not receipt["after"]):
         code, message = _rollback_issue(receipt, {}, set(), False)
         _fail(409, code, message)
     rollback_id = _rollback_id(year, batch_id)

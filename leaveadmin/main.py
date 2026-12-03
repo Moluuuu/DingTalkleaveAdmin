@@ -43,6 +43,7 @@ import uuid
 
 from leaveadmin.contact_event_receiver import CONTACT_EVENT_PATH, router as contact_event_router
 from leaveadmin.annual_admin import router as annual_admin_router
+from leaveadmin.annual_api import router as annual_api_router
 from leaveadmin.holiday_api import (
     enabled as holiday_api_enabled, initialize as initialize_holiday_api,
     router as holiday_api_router,
@@ -67,6 +68,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="公休余额管理后台", version="1.0.0", lifespan=lifespan)
 app.include_router(contact_event_router)
 app.include_router(annual_admin_router)
+app.include_router(annual_api_router)
 app.include_router(holiday_api_router)
 
 app.add_middleware(

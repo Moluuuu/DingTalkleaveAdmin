@@ -321,6 +321,16 @@ def test_round2_adjust_rollback_preserves_missing_row_and_other_ledgers(admin):
     logs = read_rows(path, 'SELECT * FROM quota_logs')
     assert post_rollback(client, batch).status_code == 200
     assert ledger(path) == baseline and read_rows(path, 'SELECT * FROM quota_logs') == logs
+    params = {'year': '2026', 'userid': '001'}
+    assert client.get(PREFIX + '/balance-history', params=params).status_code in (401, 403)
+    details = client.get(PREFIX + '/balance-history', params=params, headers=AUTH).json()
+    assert details['balance_units'] is None
+    assert not details['incomplete']
+    assert [(r['action'], r['before_units'], r['after_units'], r['delta_units']) for r in details['rows']] == [
+        ('rollback', 125, None, -125), ('adjust', None, 125, 125),
+    ]
+    untouched_year = client.get(PREFIX + '/balance-history', params={**params, 'year': '2027'}, headers=AUTH).json()
+    assert untouched_year['rows'] == []
 
 
 def test_round2_rollback_rejects_intervening_aba_for_whole_batch(admin):

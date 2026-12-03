@@ -322,6 +322,18 @@ async def annual_people(year: str, userid: list[str] | None = Query(default=None
     return {"rows": rows}
 
 
+@router.get("/balance-history")
+async def annual_balance_history(year: str, userid: str):
+    year = _year(year)
+    async with _connection() as db:
+        await db.execute("BEGIN")
+        try:
+            await _require_schema(db)
+            return await annual_round2.employee_balance_history(db, year, userid)
+        finally:
+            await db.rollback()
+
+
 async def _annual_history(year: str | None, *, snapshots: bool) -> dict:
     if year is not None:
         year = _year(year)
