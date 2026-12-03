@@ -1,4 +1,5 @@
 """Holiday-comp HTTP v1 over an isolated ASGI app and a synthetic temporary SQLite."""
+import asyncio
 import socket
 import sqlite3
 from datetime import datetime, timedelta, timezone
@@ -184,7 +185,7 @@ def test_transitions_reject_missing_or_null_identity(api):
     assert client.get(f'{PREFIX}/requests/r1', headers=AUTH).json()['data']['state'] == 'reserved'
 
 
-def test_lifespan_creates_tables_only_with_the_switch(api, tmp_path, monkeypatch):
+def test_lifespan_creates_catalog_even_with_the_switch_off(api, tmp_path, monkeypatch):
     from leaveadmin import database, main
 
     db = tmp_path / 'startup-on.db'
@@ -199,7 +200,7 @@ def test_lifespan_creates_tables_only_with_the_switch(api, tmp_path, monkeypatch
     monkeypatch.setattr(database, 'DB_PATH', off_db)
     with TestClient(main.app):
         pass
-    assert rows(off_db, "SELECT name FROM sqlite_master WHERE name LIKE 'holiday_%'") == []
+    assert rows(off_db, "SELECT name FROM sqlite_master WHERE name = 'holiday_catalog'") == [('holiday_catalog',)]
 
 
 def test_receipt_read_never_creates_tables(api, tmp_path, monkeypatch):
@@ -212,3 +213,66 @@ def test_receipt_read_never_creates_tables(api, tmp_path, monkeypatch):
     response = client.get(f'{PREFIX}/requests/r1', headers=AUTH)
     assert (response.status_code, response.json()) == (500, {'detail': {'code': 'internal_error'}})
     assert rows(db, "SELECT name FROM sqlite_master WHERE name LIKE 'holiday_%'") == []
+
+
+def test_catalog_offline_publish_is_authenticated_persistent_and_idempotent(api):
+    client, path, monkeypatch = api
+    monkeypatch.delenv('LEAVEADMIN_HOLIDAY_LEDGER', raising=False)
+    from apscheduler.schedulers.asyncio import AsyncIOScheduler
+    from leaveadmin import holiday_api, scheduler as scheduler_module
+
+    monkeypatch.setattr(scheduler_module, 'DB_PATH', path)
+    monkeypatch.setattr(holiday_api, '_ledger', lambda: HolidayLedger(path, clock=lambda: OPEN))
+    url = f'{PREFIX}/catalog'
+    body = {'holiday_id': 'admin-holiday', 'name': '合成节日', 'date': '2027-01-10',
+            'advance_days': 3, 'actor_id': 'test-admin'}
+    assert client.get(url).status_code == 401
+    assert client.post(url, json=body).status_code == 401
+    assert client.get(url, headers=AUTH).json() == {'code': 200, 'data': {'items': [], 'ledger_enabled': False}}
+    response = client.post(url, json=body, headers=AUTH)
+    assert response.status_code == 200
+    entry = dict(body, period=PERIOD, quota_half_days=2, opens_at='2027-01-06T16:00:00.000000+00:00',
+                 cutoff_at='2027-01-10T05:00:00.000000+00:00')
+    assert response.json() == {'code': 200, 'data': entry}
+    assert client.post(url, json=body, headers=AUTH).json() == response.json()
+    for change in ({'holiday_id': 'duplicate'}, {'actor_id': 'other-admin'}, {'quota_half_days': 1}):
+        duplicate = client.post(url, json=body | change, headers=AUTH)
+        assert duplicate.status_code == 409
+        assert duplicate.json() == {'detail': {'code': 'idempotency_conflict'}}
+    assert client.get(url, headers=AUTH).json()['data'] == {'items': [entry], 'ledger_enabled': False}
+    assert rows(path, 'SELECT actor_id, created_at FROM holiday_catalog') == [
+        ('test-admin', OPEN.isoformat(timespec='microseconds'))]
+    assert client.get(f'{PREFIX}/availability', params={'userid': 'u1', 'period': PERIOD}, headers=AUTH).status_code == 404
+    assert client.post(f'{PREFIX}/reserve', json=REQUEST, headers=AUTH).status_code == 404
+    scheduler = AsyncIOScheduler()
+    asyncio.run(scheduler_module.reload_holiday_jobs(scheduler, now=CUTOFF - timedelta(minutes=5)))
+    assert scheduler.get_jobs() == []
+    assert rows(path, 'SELECT coverage_through, granted_at FROM holiday_rules') == [(None, None)]
+    enabled(monkeypatch)
+    assert client.get(url, headers=AUTH).json()['data'] == {'items': [entry], 'ledger_enabled': True}
+    dup = client.post(f'{PREFIX}/rules', json=RULE, headers=AUTH)
+    assert dup.status_code == 409
+    assert dup.json() == {'detail': {'code': 'idempotency_conflict'}}
+
+
+def test_availability_http_reports_units_errors_and_does_not_write(api):
+    client, path, monkeypatch = api
+    from leaveadmin import holiday_api
+
+    enabled(monkeypatch)
+    monkeypatch.setattr(holiday_api, '_ledger', lambda: HolidayLedger(path, clock=lambda: OPEN))
+    assert client.post(f'{PREFIX}/rules', json=RULE, headers=AUTH).status_code == 200
+    url = f'{PREFIX}/availability'
+    params = {'userid': 'u1', 'period': PERIOD}
+    assert client.get(url, params=params).status_code == 401
+    before = path.read_bytes()
+    assert client.get(url, params=params, headers=AUTH).json() == {
+        'code': 200, 'data': dict(params, available_half_days=2, status='available')}
+    assert path.read_bytes() == before
+    assert client.get(url, params=params | {'period': 'bad'}, headers=AUTH).json() == {
+        'detail': {'code': 'invalid_period'}}
+    with sqlite3.connect(path) as db:
+        db.execute('DROP TABLE employees')
+    failure = client.get(url, params=params, headers=AUTH)
+    assert failure.status_code == 500
+    assert failure.json() == {'detail': {'code': 'internal_error'}}

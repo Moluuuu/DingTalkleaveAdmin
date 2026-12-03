@@ -45,7 +45,7 @@ from leaveadmin.contact_event_receiver import CONTACT_EVENT_PATH, router as cont
 from leaveadmin.annual_admin import router as annual_admin_router
 from leaveadmin.annual_api import router as annual_api_router
 from leaveadmin.holiday_api import (
-    enabled as holiday_api_enabled, initialize as initialize_holiday_api,
+    initialize as initialize_holiday_api,
     router as holiday_api_router,
 )
 load_dotenv()
@@ -57,9 +57,8 @@ RUNNER_SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "run_dingpa
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
-    if holiday_api_enabled():
-        # Schema creation stays off the request path: a receipt read never writes.
-        await asyncio.to_thread(initialize_holiday_api)
+    # The catalog can be prepared before the ledger is enabled.
+    await asyncio.to_thread(initialize_holiday_api)
     n = await cleanup_expired_snapshots()
     print(f"[App] 公休余额管理后台启动完成,清理过期快照{n}条")
     yield

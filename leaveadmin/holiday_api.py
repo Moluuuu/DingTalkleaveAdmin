@@ -1,9 +1,8 @@
 """Local HTTP v1 for the holiday-comp ledger.
 
-Disabled by default: every route answers 404 until ``LEAVEADMIN_HOLIDAY_LEDGER``
-is switched on, and the tables are created once by the application lifespan (see
-:func:`initialize`), never from a request path — reading a receipt stays a pure
-read. Authentication is the existing ``X-Auth`` middleware in
+Only the catalog is accessible while ``LEAVEADMIN_HOLIDAY_LEDGER`` is off.
+Tables are created by the application lifespan, never from a request path.
+Authentication is the existing ``X-Auth`` middleware in
 :mod:`leaveadmin.main`; this module adds no exception and exposes neither
 freezing nor batch granting. Handlers are synchronous so FastAPI runs their
 SQLite work on the threadpool instead of the event loop.
@@ -109,6 +108,43 @@ def _receipt(receipt) -> dict:
         "state": receipt.state,
         "allocations": [[holiday, half_days] for holiday, half_days in receipt.allocations],
     }
+
+
+@router.get("/catalog")
+def get_catalog():
+    try:
+        return _data({"items": _ledger().catalog(), "ledger_enabled": enabled()})
+    except Exception:
+        LOG.exception("holiday_api unexpected error endpoint=catalog_read")
+        return _internal()
+
+
+@router.post("/catalog")
+def publish_catalog_rule(payload: Any = Body(None)):
+    try:
+        body = _object(payload)
+        return _data(_ledger().publish_catalog_rule(
+            body.get("holiday_id"), body.get("name"), body.get("date"),
+            body.get("advance_days"), body.get("quota_half_days", 2), body.get("actor_id"),
+        ))
+    except HolidayLedgerError as exc:
+        return _reject(exc, "catalog_publish")
+    except Exception:
+        LOG.exception("holiday_api unexpected error endpoint=catalog_publish")
+        return _internal()
+
+
+@router.get("/availability")
+def availability(userid: str, period: str):
+    if not enabled():
+        return _disabled()
+    try:
+        return _data(_ledger().availability(userid, period))
+    except HolidayLedgerError as exc:
+        return _reject(exc, "availability")
+    except Exception:
+        LOG.exception("holiday_api unexpected error endpoint=availability")
+        return _internal()
 
 
 @router.post("/rules")

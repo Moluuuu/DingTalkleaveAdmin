@@ -14,7 +14,7 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time as wall_time, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -22,6 +22,10 @@ _BEIJING = ZoneInfo("Asia/Shanghai")
 _FREEZE_ACQUIRE_WINDOW = 1.0  # seconds before the cutoff when the write lock must be taken
 _FREEZE_WAIT_BUDGET = 1.0  # bounded active waiting, measured on the monotonic clock
 _FREEZE_BUSY_TIMEOUT = 0.1  # seconds; the freezing connection only, global settings untouched
+_CATALOG_SELECT = """
+SELECT holiday_id, name, date, advance_days, quota_half_days, actor_id, period, opens_at, cutoff_at
+FROM holiday_catalog JOIN holiday_rules USING (holiday_id)
+"""
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS holiday_rules (
     holiday_id TEXT PRIMARY KEY NOT NULL,
@@ -33,6 +37,14 @@ CREATE TABLE IF NOT EXISTS holiday_rules (
     granted_at TEXT
 );
 CREATE INDEX IF NOT EXISTS holiday_rules_period ON holiday_rules(period);
+CREATE TABLE IF NOT EXISTS holiday_catalog (
+    holiday_id TEXT PRIMARY KEY NOT NULL REFERENCES holiday_rules(holiday_id),
+    name TEXT NOT NULL,
+    date TEXT NOT NULL UNIQUE,
+    advance_days INTEGER NOT NULL CHECK (advance_days >= 0),
+    actor_id TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS holiday_roster (
     holiday_id TEXT NOT NULL REFERENCES holiday_rules(holiday_id),
     userid TEXT NOT NULL,
@@ -132,6 +144,59 @@ class HolidayLedger:
             db.execute("BEGIN IMMEDIATE")
             yield db
 
+    @contextmanager
+    def _read_snapshot(self) -> Iterator[sqlite3.Connection]:
+        uri = Path(self._db_path).resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("BEGIN")
+            yield db
+
+    def catalog(self) -> list[dict]:
+        with self._read_snapshot() as db:
+            return [dict(row) for row in db.execute(_CATALOG_SELECT + " ORDER BY date, holiday_id")]
+
+    def publish_catalog_rule(self, holiday_id: str, name: str, holiday_date: str,
+                             advance_days: int, quota_half_days: int, actor_id: str) -> dict:
+        for value in (holiday_id, name, actor_id):
+            _id(value)
+        _amount(quota_half_days)
+        if (not isinstance(holiday_date, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", holiday_date)
+                or type(advance_days) is not int or advance_days < 0):
+            raise HolidayLedgerError("invalid_rule")
+        try:
+            day = date.fromisoformat(holiday_date)
+            opens = _timestamp(datetime.combine(day - timedelta(days=advance_days), wall_time(), _BEIJING))
+            cutoff = _timestamp(datetime.combine(day, wall_time(13), _BEIJING))
+        except (ValueError, OverflowError):
+            raise HolidayLedgerError("invalid_rule") from None
+        period = holiday_date[:7]
+        _period_end(period)
+        with self._write() as db:
+            old = db.execute(_CATALOG_SELECT + " WHERE holiday_id = ?", (holiday_id,)).fetchone()
+            if old:
+                if (old["name"], old["date"], old["advance_days"], old["quota_half_days"], old["actor_id"]) != (
+                    name, holiday_date, advance_days, quota_half_days, actor_id,
+                ):
+                    raise HolidayLedgerError("idempotency_conflict")
+                return dict(old)
+            # A legacy rule already supplying this cutoff must not gain a second credit.
+            if db.execute("SELECT 1 FROM holiday_rules WHERE holiday_id = ? OR cutoff_at = ?",
+                          (holiday_id, cutoff)).fetchone():
+                raise HolidayLedgerError("idempotency_conflict")
+            now = self._now()
+            if now >= cutoff:
+                raise HolidayLedgerError("window_closed")
+            self._insert_rule(db, holiday_id, (period, opens, cutoff, quota_half_days))
+            db.execute("INSERT INTO holiday_catalog VALUES (?, ?, ?, ?, ?, ?)",
+                       (holiday_id, name, holiday_date, advance_days, actor_id, now))
+            return dict(db.execute(_CATALOG_SELECT + " WHERE holiday_id = ?", (holiday_id,)).fetchone())
+
+    @staticmethod
+    def _insert_rule(db: sqlite3.Connection, holiday_id: str, rule: tuple[str, str, str, int]) -> None:
+        db.execute("INSERT INTO holiday_rules (holiday_id, period, opens_at, cutoff_at, quota_half_days) "
+                   "VALUES (?, ?, ?, ?, ?)", (holiday_id, *rule))
+
     def register_rule(self, holiday_id: str, period: str, opens_at: datetime,
                       cutoff_at: datetime, quota_half_days: int) -> None:
         _id(holiday_id)
@@ -153,8 +218,10 @@ class HolidayLedger:
                 return
             if self._now() >= cutoff:
                 raise HolidayLedgerError("window_closed")
-            db.execute("INSERT INTO holiday_rules (holiday_id, period, opens_at, cutoff_at, quota_half_days) "
-                       "VALUES (?, ?, ?, ?, ?)", (holiday_id, *rule))
+            if db.execute("SELECT 1 FROM holiday_catalog JOIN holiday_rules USING (holiday_id) "
+                          "WHERE cutoff_at = ?", (cutoff,)).fetchone():
+                raise HolidayLedgerError("idempotency_conflict")
+            self._insert_rule(db, holiday_id, rule)
 
     @staticmethod
     def _rule(db: sqlite3.Connection, holiday_id: str) -> sqlite3.Row:
@@ -291,6 +358,67 @@ class HolidayLedger:
         return Receipt(*tuple(row), allocations)
 
 
+    @staticmethod
+    def _pool(db: sqlite3.Connection, userid: str, period: str, now: str, end: str
+              ) -> tuple[list[tuple[str, int]], int, int] | None:
+        rules = list(db.execute(
+            "SELECT * FROM holiday_rules WHERE period = ? AND opens_at <= ? "
+            "ORDER BY granted_at IS NULL, cutoff_at, holiday_id", (period, now),
+        ))
+        if now >= end or not rules:
+            return None
+        spent = dict(db.execute(
+            """SELECT a.holiday_id, sum(a.half_days) FROM holiday_allocations a
+               JOIN holiday_requests r USING (request_id)
+               WHERE r.userid = ? AND r.period = ? AND r.state IN ('reserved', 'settled')
+               GROUP BY a.holiday_id""", (userid, period),
+        ))
+        roster = {r[0] for r in db.execute(
+            "SELECT holiday_id FROM holiday_roster JOIN holiday_rules USING (holiday_id) "
+            "WHERE userid = ? AND period = ?", (userid, period),
+        )}
+        active = db.execute(
+            "SELECT 1 FROM employees WHERE userid = ? AND is_disabled = 0", (userid,),
+        ).fetchone() is not None
+        sources = []
+        pending = unproven = 0
+        for rule in rules:
+            holiday = rule["holiday_id"]
+            available = rule["quota_half_days"] - spent.get(holiday, 0)
+            if rule["granted_at"]:
+                usable = holiday in roster
+            elif now < rule["cutoff_at"]:
+                usable = active
+            else:
+                usable = False
+                if holiday in roster:
+                    pending += available
+                elif not rule["coverage_through"]:
+                    unproven += available
+            if usable and available > 0:
+                sources.append((holiday, available))
+        return sources, pending, unproven
+
+    def availability(self, userid: str, period: str) -> dict:
+        _id(userid)
+        end = _period_end(period)
+        available = 0
+        status = "closed"
+        with self._read_snapshot() as db:
+            pool = self._pool(db, userid, period, self._now(), end)
+            if pool is not None:
+                sources, pending, unproven = pool
+                available = sum(amount for _, amount in sources)
+                if available:
+                    status = "available"
+                elif pending >= 1:
+                    status = "grant_in_progress"
+                elif pending + unproven >= 1:
+                    status = "coverage_unverified"
+                else:
+                    status = "exhausted"
+        return {"userid": userid, "period": period, "available_half_days": available, "status": status}
+
     def reserve(self, request_id: str, userid: str, period: str, half_days: int) -> Receipt:
         _id(request_id)
         _id(userid)
@@ -302,49 +430,18 @@ class HolidayLedger:
                 if (old["userid"], old["period"], old["half_days"]) != (userid, period, half_days):
                     raise HolidayLedgerError("idempotency_conflict")
                 return self._receipt(db, old)
-            now = self._now()
-            rules = list(db.execute(
-                "SELECT * FROM holiday_rules WHERE period = ? AND opens_at <= ? "
-                "ORDER BY granted_at IS NULL, cutoff_at, holiday_id", (period, now),
-            ))
-            if now >= end or not rules:
+            pool = self._pool(db, userid, period, self._now(), end)
+            if pool is None:
                 raise HolidayLedgerError("window_closed")
-            spent = dict(db.execute(
-                """SELECT a.holiday_id, sum(a.half_days) FROM holiday_allocations a
-                   JOIN holiday_requests r USING (request_id)
-                   WHERE r.userid = ? AND r.period = ? AND r.state IN ('reserved', 'settled')
-                   GROUP BY a.holiday_id""", (userid, period),
-            ))
-            roster = {r[0] for r in db.execute(
-                "SELECT holiday_id FROM holiday_roster JOIN holiday_rules USING (holiday_id) "
-                "WHERE userid = ? AND period = ?", (userid, period),
-            )}
-            active = db.execute(
-                "SELECT 1 FROM employees WHERE userid = ? AND is_disabled = 0", (userid,),
-            ).fetchone() is not None
-            left, pending, unproven = half_days, 0, 0
+            sources, pending, unproven = pool
+            left = half_days
             allocations = []
-            for rule in rules:
-                holiday = rule["holiday_id"]
-                available = rule["quota_half_days"] - spent.get(holiday, 0)
-                if rule["granted_at"]:
-                    usable = holiday in roster
-                elif now < rule["cutoff_at"]:
-                    usable = active
-                else:
-                    usable = False
-                    if holiday in roster:
-                        # Only a frozen roster proves this member's pending credit.
-                        pending += available
-                    elif not rule["coverage_through"]:
-                        # Unfrozen batch: membership is unproven, never "grant in progress".
-                        unproven += available
-                if usable and available > 0:
-                    take = min(left, available)
-                    allocations.append((request_id, holiday, take))
-                    left -= take
-                    if not left:
-                        break
+            for holiday, available in sources:
+                take = min(left, available)
+                allocations.append((request_id, holiday, take))
+                left -= take
+                if not left:
+                    break
             if left:
                 if pending >= left:
                     raise HolidayLedgerError("grant_in_progress")

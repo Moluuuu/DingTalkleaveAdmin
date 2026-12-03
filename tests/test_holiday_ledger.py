@@ -426,3 +426,90 @@ def test_freeze_keeps_non_lock_errors_unmapped(account):
     with pytest.raises(sqlite3.OperationalError, match='no such table'):
         ledger.freeze_at_cutoff('first')
     assert snapshot_state(path) == (None, 0)
+
+
+def test_availability_matches_reserve_through_cutoff_and_period_end(account):
+    ledger, clock, path = account
+    person(path, 'u')
+    person(path, 'disabled', disabled=1)
+
+    def check(half_days, status, userid='u', period=PERIOD):
+        assert ledger.availability(userid, period) == {
+            'userid': userid, 'period': period, 'available_half_days': half_days, 'status': status}
+
+    check(0, 'closed', period='2027-01')
+    clock.advance(5 * 86400 - 1)
+    check(2, 'available')
+    check(0, 'exhausted', userid='disabled')
+    ledger.reserve('r1', 'u', PERIOD, 1)
+    check(1, 'available')
+    clock.advance(1)
+    check(0, 'coverage_unverified')
+    reject('trusted_coverage_missing', ledger.reserve, 'r2', 'u', PERIOD, 1)
+    # This fixture has no scheduler: inject a synthetic already-frozen roster.
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("UPDATE holiday_rules SET coverage_through = cutoff_at")
+        db.execute("INSERT INTO holiday_roster VALUES ('first', 'u')")
+    check(0, 'grant_in_progress')
+    check(0, 'exhausted', userid='disabled')
+    reject('grant_in_progress', ledger.reserve, 'r2', 'u', PERIOD, 1)
+    ledger.grant_batch('first')
+    check(1, 'available')
+    ledger.reserve('r2', 'u', PERIOD, 1)
+    check(0, 'exhausted')
+    clock.advance((NEW_MONTH - CUTOFF).total_seconds())
+    check(0, 'closed')
+
+
+def test_catalog_creation_cutoff_and_idempotent_retry(account):
+    ledger, clock, path = account
+    person(path, 'u')
+    publish = ledger.publish_catalog_rule
+    reject('idempotency_conflict', publish, 'other', 'duplicate', '2026-12-10', 2, 1, 'admin')
+    assert ledger.catalog() == []
+    clock.advance(6 * 86400 - 1)
+    args = ('soon', 'near cutoff', '2026-12-11', 0, 1, 'admin')
+    entry = publish(*args)
+    clock.advance(1)
+    assert publish(*args) == entry
+    reject('trusted_coverage_missing', ledger.freeze_at_cutoff, 'soon')
+    assert roster(path) == set()
+    clock.advance(86400)
+    boundary = ('boundary', 'at cutoff', '2026-12-12', 1, 2, 'admin')
+    reject('window_closed', publish, *boundary)
+    clock.advance(1)
+    reject('window_closed', publish, *boundary)
+    assert publish(*args) == entry
+    assert ledger.catalog() == [entry]
+    assert len(ledger.schedule_plan()) == 2
+
+
+def test_catalog_concurrent_same_date_only_publishes_once(account):
+    ledger, _, _ = account
+    barrier = Barrier(2)
+
+    def publish(holiday_id):
+        barrier.wait(timeout=5)
+        try:
+            return ledger.publish_catalog_rule(holiday_id, 'December holiday', '2026-12-11', 1, 1, 'admin')
+        except HolidayLedgerError as exc:
+            return exc.code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(publish, ('a', 'b')))
+    assert results.count('idempotency_conflict') == 1
+    entry, = ledger.catalog()
+    assert entry in results
+    assert len(ledger.schedule_plan()) == 2
+
+
+def test_availability_combines_same_month_but_not_open_neighbor_month(account):
+    ledger, _, path = account
+    person(path, 'u')
+    ledger.publish_catalog_rule('other-dec', 'December holiday', '2026-12-11', 10, 1, 'admin')
+    ledger.publish_catalog_rule('jan', 'January holiday', '2027-01-01', 30, 2, 'admin')
+    assert ledger.availability('u', PERIOD)['available_half_days'] == 3
+    assert ledger.availability('u', '2027-01')['available_half_days'] == 2
+    ledger.reserve('r1', 'u', PERIOD, 3)
+    assert ledger.availability('u', PERIOD)['status'] == 'exhausted'
+    assert ledger.availability('u', '2027-01')['available_half_days'] == 2
