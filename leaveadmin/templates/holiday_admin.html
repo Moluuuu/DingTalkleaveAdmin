@@ -5,63 +5,128 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>节假日调休后台</title>
 <style>
-  :root { color-scheme: light dark; }
-  body { font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; margin: 0; padding: 16px 20px 48px; line-height: 1.5; }
-  h1 { font-size: 20px; margin: 0 0 12px; }
-  h2 { font-size: 16px; margin: 24px 0 8px; }
-  section { max-width: 1040px; }
-  fieldset { border: 1px solid #bbb; border-radius: 6px; padding: 10px 12px; margin: 0 0 12px; }
-  label { display: inline-block; margin-right: 12px; }
-  input, select, button { font: inherit; }
-  input[type="number"] { width: 72px; }
-  button { cursor: pointer; }
-  button:disabled { cursor: not-allowed; opacity: .55; }
-  table { border-collapse: collapse; width: 100%; margin: 8px 0 4px; font-size: 13px; }
-  caption { text-align: left; font-weight: 600; padding: 4px 0; }
-  th, td { border: 1px solid #ccc; padding: 4px 6px; text-align: left; vertical-align: top; }
-  th { background: rgba(127,127,127,.14); }
-  .muted { color: #666; font-size: 13px; }
-  .msg { margin: 8px 0; padding: 8px 10px; border-radius: 6px; display: none; }
-  .msg.show { display: block; }
-  .msg.err { background: #fde8e8; color: #8b1a1a; }
-  .msg.ok { background: #e6f5ea; color: #14532d; }
-  #authBox { max-width: 360px; }
-  #authBox input { width: 100%; box-sizing: border-box; margin: 6px 0; padding: 6px; }
-  .state-granted { font-weight: 600; }
+* { box-sizing:border-box; }
+:root { --c-primary:#4f46e5; --c-primary-h:#4338ca; --c-primary-l:#eef2ff; --c-heading:#0f172a; --c-body:#475569; --c-muted:#64748b; --c-border:#e2e8f0; --c-bg:#f8fafc; --c-surface:#fff; --c-danger:#b91c1c; }
+body { margin:0; font:14px/1.5 "PingFang SC","Microsoft YaHei",system-ui,-apple-system,sans-serif; color:var(--c-body); background:var(--c-bg); }
+button, input, select { font:inherit; }
+button { cursor:pointer; }
+button:disabled { opacity:.5; cursor:not-allowed; }
+:focus-visible { outline:3px solid #818cf8; outline-offset:2px; }
+.header { background:var(--c-surface); padding:0 24px; min-height:56px; display:flex; align-items:center; border-bottom:1px solid var(--c-border); box-shadow:0 1px 2px rgb(0 0 0 / .05); }
+.header h1 { margin:0; font-size:16px; font-weight:600; color:var(--c-heading); }
+.container { max-width:1400px; margin:20px auto; padding:0 20px; }
+.toolbar { display:flex; gap:8px; margin-bottom:12px; align-items:end; flex-wrap:wrap; }
+.toolbar-spacer { flex:1; }
+.field { display:flex; flex-direction:column; gap:4px; min-width:0; }
+.field label { font-size:13px; font-weight:500; }
+input:not([type="checkbox"]), select { max-width:100%; padding:8px 12px; border:1px solid var(--c-border); border-radius:6px; color:var(--c-heading); background:var(--c-surface); }
+button { border:1px solid var(--c-border); border-radius:6px; padding:8px 14px; background:var(--c-surface); color:var(--c-heading); }
+button:hover:not(:disabled) { background:var(--c-bg); }
+.btn-primary { border-color:var(--c-primary); background:var(--c-primary); color:#fff; }
+.btn-primary:hover:not(:disabled) { background:var(--c-primary-h); }
+.hint { margin:0 0 14px; color:var(--c-muted); }
+.status { min-height:1.5em; margin:8px 0; white-space:pre-wrap; overflow-wrap:anywhere; }
+.error { color:var(--c-danger); }
+.table-wrap { overflow-x:auto; }
+table { width:100%; border-collapse:collapse; font-size:13px; }
+th, td { padding:10px 12px; text-align:left; border-bottom:1px solid var(--c-border); vertical-align:top; overflow-wrap:anywhere; }
+th { background:var(--c-bg); color:var(--c-heading); font-weight:600; }
+dialog { border:0; border-radius:12px; padding:0; color:var(--c-body); box-shadow:0 20px 25px -5px rgb(0 0 0 / .15); }
+dialog::backdrop { background:rgb(15 23 42 / .38); }
+.login { width:min(380px, calc(100% - 32px)); padding:28px; text-align:center; }
+.login h2 { margin:0 0 12px; font-size:17px; color:var(--c-heading); }
+.login input, .login button { width:100%; }
+.login input { text-align:center; }
+.visually-hidden { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; border:0; }
+.leave-switch { position: relative; }
+.leave-switch h1 button { font: inherit; color: inherit; background: transparent; border: 0; padding: 4px; cursor: pointer; }
+.leave-switch nav { position: absolute; z-index: 20; inset-inline-start: 0; top: 100%; min-width: max-content; padding: 6px; background: #fff; color: #1e293b; border: 1px solid #cbd5e1; border-radius: 8px; box-shadow: 0 6px 18px #0f172a22; }
+.leave-switch nav a, .leave-switch nav span { display: block; padding: 8px 12px; }
+.leave-switch nav a { color: #1d4ed8; }
+.leave-switch nav [aria-disabled] { color: #64748b; }
+.leave-switch :focus-visible { outline: 2px solid #2563eb; outline-offset: 2px; }
+[hidden] { display:none !important; }
+.holiday-panel { padding:20px; margin-bottom:16px; background:var(--c-surface); border:1px solid var(--c-border); border-radius:10px; }
+.holiday-panel h2 { margin:0 0 12px; font-size:16px; color:var(--c-heading); }
+.holiday-panel caption { text-align:left; margin-bottom:8px; color:var(--c-muted); }
+.muted { color:var(--c-muted); font-size:13px; }
+.msg:not(.show) { display:none; }
+.msg.err { color:var(--c-danger); }
+.msg.ok { color:#067647; }
+.state-granted { font-weight:600; }
+@media (max-width: 600px) {
+  .container { margin:12px auto; padding:0 12px; }
+  .header { padding:0 12px; }
+  .holiday-panel { padding:12px; }
+}
 </style>
 </head>
 <body>
-<section>
-  <h1>节假日调休后台</h1>
-
-  <div id="authBox">
-    <fieldset>
-      <legend>管理员口令</legend>
-      <label for="password">口令</label>
-      <input id="password" type="password" autocomplete="current-password">
-      <button id="loginBtn" type="button">登录</button>
-    </fieldset>
+<header class="header">
+  <div class="leave-switch">
+    <h1><button type="button" aria-expanded="false" aria-controls="leaveLinks">节假日调休管理<span aria-hidden="true"> ▾</span></button></h1>
+    <nav id="leaveLinks" aria-label="假种导航" hidden>
+      <span aria-current="page">节假日调休管理（当前）</span>
+      <a href="/">公休余额管理</a>
+      <a href="/annual">年假余额管理</a>
+    </nav>
   </div>
-
+  <script>
+  (() => {
+    const switcher = document.querySelector('.leave-switch');
+    const button = switcher.querySelector('button');
+    const links = switcher.querySelector('nav');
+    const toggle = open => { links.hidden = !open; button.setAttribute('aria-expanded', String(open)); };
+    button.addEventListener('click', () => toggle(links.hidden));
+    switcher.addEventListener('keydown', event => {
+      if (event.key === 'Escape' && !links.hidden) {
+        event.preventDefault();
+        toggle(false);
+        button.focus();
+      }
+    });
+    document.addEventListener('click', event => { if (!switcher.contains(event.target)) toggle(false); });
+    switcher.addEventListener('focusout', event => { if (!switcher.contains(event.relatedTarget)) toggle(false); });
+    window.addEventListener('pageshow', () => toggle(false));
+  })();
+  </script>
+</header>
+<dialog id="authBox" class="login" aria-labelledby="loginTitle">
+  <form id="loginForm">
+    <h2 id="loginTitle">节假日调休管理</h2>
+    <p class="hint">请输入管理密码</p>
+    <label class="visually-hidden" for="password">管理密码</label>
+    <input id="password" type="password" placeholder="密码" autocomplete="current-password" required>
+    <p id="loginError" class="status error" role="alert"></p>
+    <button id="loginBtn" class="btn-primary" type="submit">登录</button>
+  </form>
+</dialog>
+<main class="container">
   <div id="msg" class="msg" role="status" aria-live="polite"></div>
-
   <div id="app" hidden>
-    <fieldset>
-      <legend>月份</legend>
-      <label for="period">月份（YYYY-MM）</label>
-      <input id="period" type="month" required>
-      <button id="loadBtn" type="button">查询</button>
-      <span id="ledgerNote" class="muted"></span>
-    </fieldset>
+    <section class="holiday-panel" aria-labelledby="monthTitle">
+      <h2 id="monthTitle">按月查账</h2>
+      <div class="toolbar">
+        <div class="field"><label for="period">账期</label><input id="period" type="month" required></div>
+        <button id="loadBtn" class="btn-primary" type="button">查询</button>
+      </div>
+      <p id="ledgerNote" class="hint" role="status"></p>
+    </section>
 
-    <h2>月度概览</h2>
+    <section class="holiday-panel" aria-labelledby="summaryTableTitle">
+      <h2 id="summaryTableTitle">月度概览</h2>
+      <div class="table-wrap">
     <table id="summaryTable">
       <caption>申请状态与手工调整合计</caption>
       <thead><tr><th scope="col">项目</th><th scope="col">值</th></tr></thead>
       <tbody></tbody>
     </table>
+      </div>
+    </section>
 
-    <h2>调休批次</h2>
+    <section class="holiday-panel" aria-labelledby="rulesTableTitle">
+      <h2 id="rulesTableTitle">调休批次</h2>
+      <div class="table-wrap">
     <table id="rulesTable">
       <caption>批次状态与发放重试</caption>
       <thead>
@@ -73,15 +138,23 @@
       </thead>
       <tbody></tbody>
     </table>
+      </div>
+    </section>
 
-    <h2>员工可用额度</h2>
+    <section class="holiday-panel" aria-labelledby="employeesTableTitle">
+      <h2 id="employeesTableTitle">员工可用额度</h2>
+      <div class="table-wrap">
     <table id="employeesTable">
       <caption>按员工汇总（来源明细）</caption>
       <thead><tr><th scope="col">员工</th><th scope="col">可用（半日）</th><th scope="col">来源</th></tr></thead>
       <tbody></tbody>
     </table>
+      </div>
+    </section>
 
-    <h2>手工调整</h2>
+    <section class="holiday-panel" aria-labelledby="adjustmentsTableTitle">
+      <h2 id="adjustmentsTableTitle">手工调整</h2>
+      <div class="table-wrap">
     <table id="adjustmentsTable">
       <caption>本月已生效的额度调整</caption>
       <thead>
@@ -92,10 +165,13 @@
       </thead>
       <tbody></tbody>
     </table>
+      </div>
+    </section>
 
-    <h2>调整额度</h2>
-    <fieldset>
-      <legend>先预览、再确认</legend>
+    <section class="holiday-panel" aria-labelledby="adjustTitle">
+      <h2 id="adjustTitle">调整额度</h2>
+      <p class="hint">先预览、再确认</p>
+      <div class="toolbar">
       <label for="adjUserid">员工 userid <input id="adjUserid" type="text" required></label>
       <label for="adjMode">方式
         <select id="adjMode">
@@ -108,26 +184,27 @@
       <label for="adjReason">原因 <input id="adjReason" type="text" maxlength="500" size="30" required></label>
       <button id="previewBtn" type="button">预览</button>
       <button id="confirmBtn" type="button" disabled>确认提交</button>
+      </div>
       <div id="planBox" class="muted" aria-live="polite"></div>
       <table id="planTable" hidden>
         <caption>预览明细（确认后按此结果写入）</caption>
         <thead><tr><th scope="col">批次</th><th scope="col">调整前</th><th scope="col">本次变动</th><th scope="col">调整后</th></tr></thead>
         <tbody></tbody>
       </table>
-    </fieldset>
+    </section>
   </div>
-</section>
+</main>
 
 <script>
 (function () {
   "use strict";
 
-  var TOKEN_KEYS = ["la_auth", "leaveadmin_auth", "la_admin_token", "admin_password", "auth"];
   var API = "/api/admin/holiday";
   var state = {
     token: readToken(),
     period: "",
-    ledgerEnabled: true,
+    ledgerEnabled: false,
+    writeNote: "正在读取账期状态…",
     plan: null,
     operationId: null
   };
@@ -135,7 +212,9 @@
   var el = {
     authBox: document.getElementById("authBox"),
     password: document.getElementById("password"),
+    loginForm: document.getElementById("loginForm"),
     loginBtn: document.getElementById("loginBtn"),
+    loginError: document.getElementById("loginError"),
     msg: document.getElementById("msg"),
     app: document.getElementById("app"),
     period: document.getElementById("period"),
@@ -158,15 +237,16 @@
   };
 
   function readToken() {
-    for (var i = 0; i < TOKEN_KEYS.length; i += 1) {
-      var value = null;
-      try { value = window.localStorage.getItem(TOKEN_KEYS[i]); } catch (e) { value = null; }
-      if (!value) {
-        try { value = window.sessionStorage.getItem(TOKEN_KEYS[i]); } catch (e) { value = null; }
+    const stored = localStorage.getItem('leaveAdminAuth');
+    if (!stored) return '';
+    try {
+      const obj = JSON.parse(stored);
+      if (Date.now() - obj.ts > 30 * 24 * 3600 * 1000) {
+        localStorage.removeItem('leaveAdminAuth');
+        return '';
       }
-      if (value) { return value; }
-    }
-    return "";
+      return obj.pwd || '';
+    } catch (_) { return ''; }
   }
 
   function showMessage(kind, text) {
@@ -182,7 +262,8 @@
   function setLoggedIn(token) {
     state.token = token || "";
     var authed = Boolean(state.token);
-    el.authBox.hidden = authed;
+    if (authed && el.authBox.open) el.authBox.close();
+    if (!authed && !el.authBox.open) el.authBox.showModal();
     el.app.hidden = !authed;
     if (authed) { updateWriteControls(); }
   }
@@ -234,9 +315,7 @@
 
   function updateWriteControls() {
     var enabled = state.ledgerEnabled;
-    el.ledgerNote.textContent = enabled
-      ? "账本已开启，可执行发放重试与额度调整。"
-      : "账本当前关闭：仅可查账，写入已禁用。";
+    el.ledgerNote.textContent = state.writeNote;
     el.previewBtn.disabled = !enabled;
     el.confirmBtn.disabled = !enabled || !state.plan || !state.operationId;
     el.retryButtons.forEach(function (button) { button.disabled = !enabled; });
@@ -262,8 +341,8 @@
     var rows = [
       ["月份", data.period || state.period],
       ["当前时间", formatTime(data.now)],
-      ["账本可写（本月未封账）", data.writable ? "是" : "否"],
-      ["账本开关", state.ledgerEnabled ? "开启" : "关闭"],
+      ["账期状态", data.writable ? "未关账" : "已关账"],
+      ["人工操作", state.ledgerEnabled ? "可操作" : "仅查账"],
       ["申请：预留", requests.reserved || 0],
       ["申请：已结算", requests.settled || 0],
       ["申请：已释放", requests.released || 0],
@@ -345,6 +424,10 @@
 
   function renderMonth(data) {
     state.ledgerEnabled = data.ledger_enabled === true && data.manual_ready === true && data.writable === true;
+    state.writeNote = !data.writable ? "本月已关账，仅可查账。"
+      : !data.ledger_enabled ? "调休账本未启用，仅可查账。"
+      : !data.manual_ready ? "人工操作尚未启用，仅可查账。"
+      : "可发放重试或调整额度，提交前请核对。";
     resetPlan();
     renderSummary(data);
     renderRules(data);
@@ -365,6 +448,7 @@
       return;
     }
     state.period = period;
+    state.writeNote = "正在读取账期状态…";
     state.ledgerEnabled = false;
     resetPlan();
     updateWriteControls();
@@ -517,9 +601,9 @@
 
   function handleError(error) {
     if (error && error.status === 401) {
-      try { window.sessionStorage.removeItem("la_auth"); } catch (e) { /* ignore */ }
+      if (readToken() === state.token) localStorage.removeItem("leaveAdminAuth");
       setLoggedIn("");
-      showMessage("err", "口令无效或已失效，请重新登录。");
+      el.loginError.textContent = "登录已失效，请重新登录。";
       return;
     }
     var code = error && error.code ? "（" + error.code + "）" : "";
@@ -528,27 +612,30 @@
 
   function login() {
     var password = el.password.value;
-    if (!password) { showMessage("err", "请输入口令。"); return; }
+    if (!password) return;
+    el.loginBtn.disabled = true;
+    el.loginError.textContent = "";
     fetch("/api/auth", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ password: password }),
       credentials: "same-origin"
     }).then(function (response) {
-      if (!response.ok) { throw new Error("口令错误"); }
-      try { window.sessionStorage.setItem("la_auth", password); } catch (e) { /* ignore */ }
+      if (!response.ok) { throw new Error("管理密码错误"); }
+      localStorage.setItem("leaveAdminAuth", JSON.stringify({pwd: password, ts: Date.now()}));
       el.password.value = "";
       setLoggedIn(password);
       clearMessage();
       loadMonth();
     }).catch(function (error) {
-      showMessage("err", error && error.message ? error.message : "登录失败");
-    });
+      el.loginError.textContent = error && error.message ? error.message : "登录失败";
+    }).finally(function () { el.loginBtn.disabled = false; });
   }
 
-  el.loginBtn.addEventListener("click", login);
-  el.password.addEventListener("keydown", function (event) {
-    if (event.key === "Enter") { login(); }
+  el.authBox.addEventListener("cancel", function (event) { event.preventDefault(); });
+  el.loginForm.addEventListener("submit", function (event) {
+    event.preventDefault();
+    login();
   });
   el.loadBtn.addEventListener("click", loadMonth);
   el.period.addEventListener("change", function () { resetPlan(); });
