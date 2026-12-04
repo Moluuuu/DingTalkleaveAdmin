@@ -276,3 +276,70 @@ def test_availability_http_reports_units_errors_and_does_not_write(api):
     failure = client.get(url, params=params, headers=AUTH)
     assert failure.status_code == 500
     assert failure.json() == {'detail': {'code': 'internal_error'}}
+
+
+def test_admin_console_month_and_atomic_operations(api):
+    client, path, monkeypatch = api
+    from leaveadmin import holiday_admin
+
+    prefix = '/api/admin/holiday'
+    same_site = AUTH | {'Origin': 'http://testserver'}
+    clock = [OPEN]
+    ledger = HolidayLedger(path, clock=lambda: clock[0])
+    ledger.register_rule('h1', PERIOD, OPEN, CUTOFF, 2)
+    clock[0] = CUTOFF + timedelta(seconds=1)
+    monkeypatch.setattr(holiday_admin, '_ledger', lambda: ledger)
+    monkeypatch.delenv('LEAVEADMIN_HOLIDAY_LEDGER', raising=False)
+
+    def month():
+        response = client.get(f'{prefix}/months/{PERIOD}', headers=AUTH)
+        assert response.status_code == 200, response.text
+        return response.json()['data']
+
+    def post(endpoint, body, headers=same_site):
+        return client.post(prefix + endpoint, json=body, headers=headers)
+
+    assert client.get('/admin/holiday').status_code == 200
+    assert client.get(f'{prefix}/months/{PERIOD}').status_code == 401
+    initial = path.read_bytes()
+    assert month()['rules'][0]['state'] == 'missed'
+    assert not month()['ledger_enabled'] and not month()['manual_ready']
+    assert post('/batches/h1/retry', {'reason': 'verify'}).json()['detail']['code'] == 'holiday_ledger_disabled'
+    assert path.read_bytes() == initial
+
+    enabled(monkeypatch)
+    assert post('/batches/h1/retry', {'reason': 'verify'}, AUTH | {'Origin': 'https://testserver'}).status_code == 403
+    assert post('/batches/h1/retry', {'reason': 'verify'}).json()['detail']['code'] == 'manual_schema_required'
+    with sqlite3.connect(path) as db:
+        db.executescript((Path(__file__).parents[1] / 'docs/holiday-manual-adjustment-up.sql').read_text())
+    assert post('/batches/h1/retry', {'reason': 'verify'}).json()['detail']['code'] == 'trusted_coverage_missing'
+    with sqlite3.connect(path) as db:
+        db.execute('UPDATE holiday_rules SET coverage_through=cutoff_at WHERE holiday_id=?', ('h1',))
+        db.execute('INSERT INTO holiday_roster VALUES (?,?)', ('h1', 'u1'))
+    assert post('/batches/h1/retry', {'reason': 'verify'}).json()['data']['already_granted'] is False
+    assert post('/batches/h1/retry', {'reason': 'verify'}).json()['data']['already_granted'] is True
+    assert ledger.availability('u1', PERIOD)['available_half_days'] == 2
+    assert ledger.availability('u2', PERIOD)['available_half_days'] == 0
+
+    data = {'userid':'u1', 'period':PERIOD, 'mode':'add', 'half_days':1}
+    assert post('/adjustments/preview', data | {'userid':'u2'}).json()['detail']['code'] == 'not_granted'
+    old = post('/adjustments/preview', data).json()['data']
+    ledger.reserve('released-after-preview', 'u1', PERIOD, 1)
+    ledger.release('released-after-preview')
+    apply = data | {'operation_id':'op1', 'reason':'verified', 'digest':old['digest']}
+    assert ledger.availability('u1', PERIOD)['available_half_days'] == 2
+    assert post('/adjustments/confirm', apply).json()['detail']['code'] == 'preview_stale'
+
+    for idx, (mode, amount, balance) in enumerate([('add', 1, 3), ('subtract', 2, 1), ('set', 0, 0)]):
+        payload = data | {'mode':mode, 'half_days':amount}
+        plan = post('/adjustments/preview', payload).json()['data']
+        confirm = payload | {'operation_id':f'actual-{idx}', 'reason':'verified', 'digest':plan['digest']}
+        assert post('/adjustments/confirm', confirm).json()['data']['after_half_days'] == balance
+        assert post('/adjustments/confirm', confirm).json()['data']['already_applied'] is True
+        assert post('/adjustments/confirm', confirm | {'reason':'different'}).json()['detail']['code'] == 'idempotency_conflict'
+        assert ledger.availability('u1', PERIOD)['available_half_days'] == balance
+    assert month()['requests']['released'] == 1
+    assert len(month()['adjustments']) == 3
+    clock[0] = CUTOFF + timedelta(days=30)
+    assert not month()['writable']
+    assert post('/adjustments/preview', data).json()['detail']['code'] == 'window_closed'

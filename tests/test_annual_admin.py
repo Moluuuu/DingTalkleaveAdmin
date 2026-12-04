@@ -95,7 +95,7 @@ def test_routes_auth_and_template(admin):
     assert '<a href="/">公休余额管理</a>' in annual.text
     assert 'id="leaveKind"' not in public.text and 'id="leaveKind"' not in annual.text
     assert 'id="departedTab"' not in public.text
-    assert all("节假日调休管理（暂未开放）" in page.text for page in (public, annual))
+    assert all('<a href="/admin/holiday">节假日调休管理</a>' in page.text for page in (public, annual))
     for label in ("人员管理", "操作日志", "备份记录"):
         assert label in annual.text
     for label in ("离职候选", "额度规则", "定时任务"):

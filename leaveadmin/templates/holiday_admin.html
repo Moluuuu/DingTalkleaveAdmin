@@ -1,0 +1,567 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>节假日调休后台</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; margin: 0; padding: 16px 20px 48px; line-height: 1.5; }
+  h1 { font-size: 20px; margin: 0 0 12px; }
+  h2 { font-size: 16px; margin: 24px 0 8px; }
+  section { max-width: 1040px; }
+  fieldset { border: 1px solid #bbb; border-radius: 6px; padding: 10px 12px; margin: 0 0 12px; }
+  label { display: inline-block; margin-right: 12px; }
+  input, select, button { font: inherit; }
+  input[type="number"] { width: 72px; }
+  button { cursor: pointer; }
+  button:disabled { cursor: not-allowed; opacity: .55; }
+  table { border-collapse: collapse; width: 100%; margin: 8px 0 4px; font-size: 13px; }
+  caption { text-align: left; font-weight: 600; padding: 4px 0; }
+  th, td { border: 1px solid #ccc; padding: 4px 6px; text-align: left; vertical-align: top; }
+  th { background: rgba(127,127,127,.14); }
+  .muted { color: #666; font-size: 13px; }
+  .msg { margin: 8px 0; padding: 8px 10px; border-radius: 6px; display: none; }
+  .msg.show { display: block; }
+  .msg.err { background: #fde8e8; color: #8b1a1a; }
+  .msg.ok { background: #e6f5ea; color: #14532d; }
+  #authBox { max-width: 360px; }
+  #authBox input { width: 100%; box-sizing: border-box; margin: 6px 0; padding: 6px; }
+  .state-granted { font-weight: 600; }
+</style>
+</head>
+<body>
+<section>
+  <h1>节假日调休后台</h1>
+
+  <div id="authBox">
+    <fieldset>
+      <legend>管理员口令</legend>
+      <label for="password">口令</label>
+      <input id="password" type="password" autocomplete="current-password">
+      <button id="loginBtn" type="button">登录</button>
+    </fieldset>
+  </div>
+
+  <div id="msg" class="msg" role="status" aria-live="polite"></div>
+
+  <div id="app" hidden>
+    <fieldset>
+      <legend>月份</legend>
+      <label for="period">月份（YYYY-MM）</label>
+      <input id="period" type="month" required>
+      <button id="loadBtn" type="button">查询</button>
+      <span id="ledgerNote" class="muted"></span>
+    </fieldset>
+
+    <h2>月度概览</h2>
+    <table id="summaryTable">
+      <caption>申请状态与手工调整合计</caption>
+      <thead><tr><th scope="col">项目</th><th scope="col">值</th></tr></thead>
+      <tbody></tbody>
+    </table>
+
+    <h2>调休批次</h2>
+    <table id="rulesTable">
+      <caption>批次状态与发放重试</caption>
+      <thead>
+        <tr>
+          <th scope="col">节日</th><th scope="col">日期</th><th scope="col">提前天数</th>
+          <th scope="col">名额（半日）</th><th scope="col">开放</th><th scope="col">截止</th>
+          <th scope="col">名单人数</th><th scope="col">状态</th><th scope="col">操作</th>
+        </tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+
+    <h2>员工可用额度</h2>
+    <table id="employeesTable">
+      <caption>按员工汇总（来源明细）</caption>
+      <thead><tr><th scope="col">员工</th><th scope="col">可用（半日）</th><th scope="col">来源</th></tr></thead>
+      <tbody></tbody>
+    </table>
+
+    <h2>手工调整</h2>
+    <table id="adjustmentsTable">
+      <caption>本月已生效的额度调整</caption>
+      <thead>
+        <tr>
+          <th scope="col">时间</th><th scope="col">员工</th><th scope="col">批次</th>
+          <th scope="col">半日</th><th scope="col">原因</th><th scope="col">操作人</th>
+        </tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+
+    <h2>调整额度</h2>
+    <fieldset>
+      <legend>先预览、再确认</legend>
+      <label for="adjUserid">员工 userid <input id="adjUserid" type="text" required></label>
+      <label for="adjMode">方式
+        <select id="adjMode">
+          <option value="add">增加</option>
+          <option value="subtract">扣减</option>
+          <option value="set">设为</option>
+        </select>
+      </label>
+      <label for="adjHalfDays">半日数 <input id="adjHalfDays" type="number" min="0" step="1" value="1" required></label>
+      <label for="adjReason">原因 <input id="adjReason" type="text" maxlength="500" size="30" required></label>
+      <button id="previewBtn" type="button">预览</button>
+      <button id="confirmBtn" type="button" disabled>确认提交</button>
+      <div id="planBox" class="muted" aria-live="polite"></div>
+      <table id="planTable" hidden>
+        <caption>预览明细（确认后按此结果写入）</caption>
+        <thead><tr><th scope="col">批次</th><th scope="col">调整前</th><th scope="col">本次变动</th><th scope="col">调整后</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </fieldset>
+  </div>
+</section>
+
+<script>
+(function () {
+  "use strict";
+
+  var TOKEN_KEYS = ["la_auth", "leaveadmin_auth", "la_admin_token", "admin_password", "auth"];
+  var API = "/api/admin/holiday";
+  var state = {
+    token: readToken(),
+    period: "",
+    ledgerEnabled: true,
+    plan: null,
+    operationId: null
+  };
+
+  var el = {
+    authBox: document.getElementById("authBox"),
+    password: document.getElementById("password"),
+    loginBtn: document.getElementById("loginBtn"),
+    msg: document.getElementById("msg"),
+    app: document.getElementById("app"),
+    period: document.getElementById("period"),
+    loadBtn: document.getElementById("loadBtn"),
+    ledgerNote: document.getElementById("ledgerNote"),
+    summaryBody: document.querySelector("#summaryTable tbody"),
+    rulesBody: document.querySelector("#rulesTable tbody"),
+    employeesBody: document.querySelector("#employeesTable tbody"),
+    adjustmentsBody: document.querySelector("#adjustmentsTable tbody"),
+    adjUserid: document.getElementById("adjUserid"),
+    adjMode: document.getElementById("adjMode"),
+    adjHalfDays: document.getElementById("adjHalfDays"),
+    adjReason: document.getElementById("adjReason"),
+    previewBtn: document.getElementById("previewBtn"),
+    confirmBtn: document.getElementById("confirmBtn"),
+    planBox: document.getElementById("planBox"),
+    planTable: document.getElementById("planTable"),
+    planBody: document.querySelector("#planTable tbody"),
+    retryButtons: []
+  };
+
+  function readToken() {
+    for (var i = 0; i < TOKEN_KEYS.length; i += 1) {
+      var value = null;
+      try { value = window.localStorage.getItem(TOKEN_KEYS[i]); } catch (e) { value = null; }
+      if (!value) {
+        try { value = window.sessionStorage.getItem(TOKEN_KEYS[i]); } catch (e) { value = null; }
+      }
+      if (value) { return value; }
+    }
+    return "";
+  }
+
+  function showMessage(kind, text) {
+    el.msg.className = "msg show " + kind;
+    el.msg.textContent = text;
+  }
+
+  function clearMessage() {
+    el.msg.className = "msg";
+    el.msg.textContent = "";
+  }
+
+  function setLoggedIn(token) {
+    state.token = token || "";
+    var authed = Boolean(state.token);
+    el.authBox.hidden = authed;
+    el.app.hidden = !authed;
+    if (authed) { updateWriteControls(); }
+  }
+
+  function request(path, options) {
+    var opts = options || {};
+    var headers = {};
+    if (state.token) { headers["X-Auth"] = state.token; }
+    if (opts.body !== undefined) { headers["Content-Type"] = "application/json"; }
+    return fetch(path, {
+      method: opts.method || "GET",
+      headers: headers,
+      body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
+      credentials: "same-origin"
+    }).then(function (response) {
+      return response.json().catch(function () { return {}; }).then(function (body) {
+        if (!response.ok) {
+          var detail = body && body.detail;
+          var code = detail && detail.code ? detail.code : "http_" + response.status;
+          var message = (detail && detail.message) || body.message || code;
+          var error = new Error(message);
+          error.status = response.status;
+          error.code = code;
+          throw error;
+        }
+        return body && body.data !== undefined ? body.data : body;
+      });
+    });
+  }
+
+  function cell(row, text, tag) {
+    var node = document.createElement(tag || "td");
+    node.textContent = text === null || text === undefined ? "" : String(text);
+    row.appendChild(node);
+    return node;
+  }
+
+  function clear(node) {
+    while (node.firstChild) { node.removeChild(node.firstChild); }
+  }
+
+  function emptyRow(tbody, columns, text) {
+    var row = document.createElement("tr");
+    var td = cell(row, text);
+    td.colSpan = columns;
+    td.className = "muted";
+    tbody.appendChild(row);
+  }
+
+  function updateWriteControls() {
+    var enabled = state.ledgerEnabled;
+    el.ledgerNote.textContent = enabled
+      ? "账本已开启，可执行发放重试与额度调整。"
+      : "账本当前关闭：仅可查账，写入已禁用。";
+    el.previewBtn.disabled = !enabled;
+    el.confirmBtn.disabled = !enabled || !state.plan || !state.operationId;
+    el.retryButtons.forEach(function (button) { button.disabled = !enabled; });
+    if (!enabled) { resetPlan(); }
+  }
+
+  function resetPlan() {
+    state.plan = null;
+    state.operationId = null;
+    el.planTable.hidden = true;
+    clear(el.planBody);
+    el.planBox.textContent = "";
+    el.confirmBtn.disabled = true;
+  }
+
+  function formatTime(value) {
+    return value ? String(value) : "—";
+  }
+
+  function renderSummary(data) {
+    clear(el.summaryBody);
+    var requests = data.requests || {};
+    var rows = [
+      ["月份", data.period || state.period],
+      ["当前时间", formatTime(data.now)],
+      ["账本可写（本月未封账）", data.writable ? "是" : "否"],
+      ["账本开关", state.ledgerEnabled ? "开启" : "关闭"],
+      ["申请：预留", requests.reserved || 0],
+      ["申请：已结算", requests.settled || 0],
+      ["申请：已释放", requests.released || 0],
+      ["申请：已退回", requests.refunded || 0],
+      ["手工调整合计（半日）", data.adjustment_total_half_days || 0]
+    ];
+    rows.forEach(function (item) {
+      var row = document.createElement("tr");
+      cell(row, item[0], "th").scope = "row";
+      cell(row, item[1]);
+      el.summaryBody.appendChild(row);
+    });
+  }
+
+  function renderRules(data) {
+    clear(el.rulesBody);
+    el.retryButtons = [];
+    var rules = data.rules || [];
+    if (!rules.length) { emptyRow(el.rulesBody, 9, "本月无调休批次。"); return; }
+    rules.forEach(function (rule) {
+      var row = document.createElement("tr");
+      cell(row, rule.name);
+      cell(row, rule.date);
+      cell(row, rule.advance_days);
+      cell(row, rule.quota_half_days);
+      cell(row, formatTime(rule.opens_at));
+      cell(row, formatTime(rule.cutoff_at));
+      cell(row, rule.roster_size);
+      var stateCell = cell(row, rule.state + (rule.granted ? "（已发放）" : (rule.frozen ? "（已冻结）" : "")));
+      stateCell.className = "state-" + String(rule.state);
+      var actionCell = cell(row, "");
+      if (rule.frozen && !rule.granted) {
+        var button = document.createElement("button");
+        button.type = "button";
+        button.textContent = "重试发放";
+        button.disabled = !state.ledgerEnabled;
+        button.addEventListener("click", function () { retryBatch(rule, button); });
+        actionCell.appendChild(button);
+        el.retryButtons.push(button);
+      } else {
+        actionCell.className = "muted";
+        actionCell.textContent = "无需操作";
+      }
+      el.rulesBody.appendChild(row);
+    });
+  }
+
+  function renderEmployees(data) {
+    clear(el.employeesBody);
+    var employees = data.employees || [];
+    if (!employees.length) { emptyRow(el.employeesBody, 3, "本月暂无已发放批次的员工额度。"); return; }
+    employees.forEach(function (item) {
+      var row = document.createElement("tr");
+      cell(row, item.userid);
+      cell(row, item.available_half_days);
+      var sources = (item.sources || []).map(function (source) {
+        return source.holiday_id + "：" + source.available_half_days;
+      }).join("；");
+      cell(row, sources);
+      el.employeesBody.appendChild(row);
+    });
+  }
+
+  function renderAdjustments(data) {
+    clear(el.adjustmentsBody);
+    var items = data.adjustments || [];
+    if (!items.length) { emptyRow(el.adjustmentsBody, 6, "本月暂无手工调整。"); return; }
+    items.forEach(function (item) {
+      var row = document.createElement("tr");
+      cell(row, formatTime(item.created_at));
+      cell(row, item.userid);
+      cell(row, item.holiday_id);
+      cell(row, item.half_days);
+      cell(row, item.reason);
+      cell(row, item.actor);
+      el.adjustmentsBody.appendChild(row);
+    });
+  }
+
+  function renderMonth(data) {
+    state.ledgerEnabled = data.ledger_enabled === true && data.manual_ready === true && data.writable === true;
+    resetPlan();
+    renderSummary(data);
+    renderRules(data);
+    renderEmployees(data);
+    renderAdjustments(data);
+    updateWriteControls();
+    if (!data.writable) {
+      showMessage("err", "本月已过可调整窗口（" + (data.period || state.period) + "），写入将被拒绝。");
+    } else {
+      clearMessage();
+    }
+  }
+
+  function loadMonth() {
+    var period = el.period.value;
+    if (!/^[0-9]{4}-(0[1-9]|1[0-2])$/.test(period)) {
+      showMessage("err", "请选择月份。");
+      return;
+    }
+    state.period = period;
+    state.ledgerEnabled = false;
+    resetPlan();
+    updateWriteControls();
+    clearMessage();
+    request(API + "/months/" + encodeURIComponent(period)).then(function (data) {
+      if (state.period !== period) return;
+      renderMonth(data || {});
+    }).catch(handleError);
+  }
+
+  function retryBatch(rule, button) {
+    if (!state.ledgerEnabled) { return; }
+    var reason = window.prompt("请输入重试发放原因（必填，最多 500 字）：", "");
+    if (reason === null) { return; }
+    reason = reason.trim();
+    if (!reason) { showMessage("err", "原因不能为空，已取消。"); return; }
+    if (reason.length > 500) { showMessage("err", "原因超过 500 字，已取消。"); return; }
+    var confirmed = window.confirm(
+      "确认对批次「" + rule.name + "（" + rule.date + "）」按已冻结名单重新发放？\n" +
+      "名单人数：" + rule.roster_size + "，当前状态：" + rule.state + "\n原因：" + reason
+    );
+    if (!confirmed) { return; }
+    button.disabled = true;
+    request(API + "/batches/" + encodeURIComponent(rule.holiday_id) + "/retry", {
+      method: "POST",
+      body: { reason: reason }
+    }).then(function (result) {
+      var data = result || {};
+      showMessage("ok", "发放完成：状态 " + data.state + "，名单 " + data.roster_size + " 人" +
+        (data.already_granted ? "（此前已发放）" : "") + "。");
+      loadMonth();
+    }).catch(function (error) {
+      button.disabled = !state.ledgerEnabled;
+      handleError(error);
+    });
+  }
+
+  function readAdjustment() {
+    var userid = el.adjUserid.value.trim();
+    var mode = el.adjMode.value;
+    var halfDays = Number(el.adjHalfDays.value);
+    var reason = el.adjReason.value.trim();
+    if (!userid) { showMessage("err", "请填写员工 userid。"); return null; }
+    if (!/^[0-9]+$/.test(el.adjHalfDays.value) || !Number.isInteger(halfDays) || halfDays < 0) {
+      showMessage("err", "半日数必须为非负整数。"); return null;
+    }
+    if (mode !== "set" && halfDays === 0) { showMessage("err", "增加或扣减必须大于 0。"); return null; }
+    if (!reason) { showMessage("err", "请填写调整原因。"); return null; }
+    if (reason.length > 500) { showMessage("err", "原因不能超过 500 字。"); return null; }
+    return { userid: userid, mode: mode, half_days: halfDays, reason: reason };
+  }
+
+  function newOperationId() {
+    if (window.crypto && typeof window.crypto.randomUUID === "function") {
+      return window.crypto.randomUUID().replace(/-/g, "");
+    }
+    var bytes = new Uint8Array(16);
+    if (window.crypto && window.crypto.getRandomValues) {
+      window.crypto.getRandomValues(bytes);
+    } else {
+      for (var i = 0; i < bytes.length; i += 1) { bytes[i] = Math.floor(Math.random() * 256); }
+    }
+    var out = "";
+    for (var j = 0; j < bytes.length; j += 1) { out += (bytes[j] + 256).toString(16).slice(1); }
+    return out;
+  }
+
+  function renderPlan(plan) {
+    clear(el.planBody);
+    (plan.sources || []).forEach(function (item) {
+      var row = document.createElement("tr");
+      cell(row, item.holiday_id);
+      cell(row, item.before_half_days);
+      cell(row, item.delta_half_days);
+      cell(row, item.after_half_days);
+      el.planBody.appendChild(row);
+    });
+    el.planTable.hidden = false;
+    el.planBox.textContent = "调整前合计 " + plan.before_half_days + " 半日 → 调整后合计 " +
+      plan.after_half_days + " 半日（变动 " + plan.delta_half_days + "）。确认前不会写入任何数据。";
+  }
+
+  function previewAdjustment() {
+    if (!state.ledgerEnabled) { return; }
+    var input = readAdjustment();
+    if (!input) { return; }
+    resetPlan();
+    var operationId = newOperationId();
+    request(API + "/adjustments/preview", {
+      method: "POST",
+      body: {
+        userid: input.userid,
+        period: state.period,
+        mode: input.mode,
+        half_days: input.half_days
+      }
+    }).then(function (plan) {
+      if (!plan || !plan.digest) {
+        showMessage("err", "预览未返回校验摘要，已停止，未写入。");
+        return;
+      }
+      state.plan = {
+        digest: plan.digest,
+        userid: input.userid,
+        mode: input.mode,
+        half_days: input.half_days,
+        reason: input.reason
+      };
+      state.operationId = operationId;
+      renderPlan(plan);
+      updateWriteControls();
+      showMessage("ok", "预览已生成，请核对后点击「确认提交」。");
+    }).catch(handleError);
+  }
+
+  function confirmAdjustment() {
+    if (!state.ledgerEnabled || !state.plan || !state.operationId) { return; }
+    var plan = state.plan;
+    var confirmed = window.confirm(
+      "确认为 " + plan.userid + " 调整 " + state.period + " 额度？\n" +
+      "方式：" + el.adjMode.options[el.adjMode.selectedIndex].text + "，半日数：" + plan.half_days + "\n" +
+      "原因：" + plan.reason
+    );
+    if (!confirmed) { return; }
+    el.confirmBtn.disabled = true;
+    request(API + "/adjustments/confirm", {
+      method: "POST",
+      body: {
+        operation_id: state.operationId,
+        userid: plan.userid,
+        period: state.period,
+        mode: plan.mode,
+        half_days: plan.half_days,
+        reason: plan.reason,
+        digest: plan.digest
+      }
+    }).then(function (result) {
+      var data = result || {};
+      var text = data.already_applied
+        ? "该操作此前已提交（幂等命中），未重复写入。"
+        : "调整已写入：调整前 " + data.before_half_days + " → 调整后 " + data.after_half_days + " 半日。";
+      resetPlan();
+      showMessage("ok", text);
+      loadMonth();
+    }).catch(function (error) {
+      updateWriteControls();
+      handleError(error);
+    });
+  }
+
+  function handleError(error) {
+    if (error && error.status === 401) {
+      try { window.sessionStorage.removeItem("la_auth"); } catch (e) { /* ignore */ }
+      setLoggedIn("");
+      showMessage("err", "口令无效或已失效，请重新登录。");
+      return;
+    }
+    var code = error && error.code ? "（" + error.code + "）" : "";
+    showMessage("err", "操作失败" + code + "：" + (error && error.message ? error.message : "未知错误"));
+  }
+
+  function login() {
+    var password = el.password.value;
+    if (!password) { showMessage("err", "请输入口令。"); return; }
+    fetch("/api/auth", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password: password }),
+      credentials: "same-origin"
+    }).then(function (response) {
+      if (!response.ok) { throw new Error("口令错误"); }
+      try { window.sessionStorage.setItem("la_auth", password); } catch (e) { /* ignore */ }
+      el.password.value = "";
+      setLoggedIn(password);
+      clearMessage();
+      loadMonth();
+    }).catch(function (error) {
+      showMessage("err", error && error.message ? error.message : "登录失败");
+    });
+  }
+
+  el.loginBtn.addEventListener("click", login);
+  el.password.addEventListener("keydown", function (event) {
+    if (event.key === "Enter") { login(); }
+  });
+  el.loadBtn.addEventListener("click", loadMonth);
+  el.period.addEventListener("change", function () { resetPlan(); });
+  el.previewBtn.addEventListener("click", previewAdjustment);
+  el.confirmBtn.addEventListener("click", confirmAdjustment);
+  el.adjMode.addEventListener("change", resetPlan);
+
+  var now = new Date();
+  el.period.value = now.getFullYear() + "-" + String(now.getMonth() + 1).padStart(2, "0");
+  state.period = el.period.value;
+  setLoggedIn(state.token);
+  if (state.token) { loadMonth(); }
+}());
+</script>
+</body>
+</html>

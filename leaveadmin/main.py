@@ -44,6 +44,7 @@ import uuid
 from leaveadmin.contact_event_receiver import CONTACT_EVENT_PATH, router as contact_event_router
 from leaveadmin.annual_admin import router as annual_admin_router
 from leaveadmin.annual_api import router as annual_api_router
+from leaveadmin.holiday_admin import router as holiday_admin_router
 from leaveadmin.holiday_api import (
     initialize as initialize_holiday_api,
     router as holiday_api_router,
@@ -69,6 +70,7 @@ app.include_router(contact_event_router)
 app.include_router(annual_admin_router)
 app.include_router(annual_api_router)
 app.include_router(holiday_api_router)
+app.include_router(holiday_admin_router)
 
 app.add_middleware(
     CORSMiddleware,
@@ -115,6 +117,11 @@ async def index():
 async def annual_index():
     html_path = Path(__file__).parent / "templates" / "annual_admin.html"
     return html_path.read_text(encoding="utf-8")
+
+
+@app.get('/admin/holiday', response_class=HTMLResponse)
+async def holiday_index():
+    return (Path(__file__).parent / 'templates' / 'holiday_admin.html').read_text(encoding='utf-8')
 
 
 @app.post("/api/auth")

@@ -8,9 +8,12 @@ instant and never recomputed; no public-leave or annual-leave table is touched.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import sqlite3
 import time
+import uuid
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -72,6 +75,10 @@ class HolidayLedgerError(ValueError):
         self.code = code
         super().__init__(code)
 
+
+def _digest(value: dict) -> str:
+    encoded = json.dumps(value, sort_keys=True, separators=(',', ':')).encode()
+    return hashlib.sha256(encoded).hexdigest()
 
 def _timestamp(value: datetime) -> str:
     if not isinstance(value, datetime) or value.utcoffset() is None:
@@ -380,11 +387,12 @@ class HolidayLedger:
         active = db.execute(
             "SELECT 1 FROM employees WHERE userid = ? AND is_disabled = 0", (userid,),
         ).fetchone() is not None
+        deltas = HolidayLedger._deltas(db, userid, period)
         sources = []
         pending = unproven = 0
         for rule in rules:
             holiday = rule["holiday_id"]
-            available = rule["quota_half_days"] - spent.get(holiday, 0)
+            available = rule["quota_half_days"] + deltas.get(holiday, 0) - spent.get(holiday, 0)
             if rule["granted_at"]:
                 usable = holiday in roster
             elif now < rule["cutoff_at"]:
@@ -398,6 +406,295 @@ class HolidayLedger:
             if usable and available > 0:
                 sources.append((holiday, available))
         return sources, pending, unproven
+
+    @staticmethod
+    def _manual_ready(db: sqlite3.Connection) -> bool:
+        return db.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN "
+                          "('holiday_manual_adjustments', 'holiday_admin_audit')").fetchone()[0] == 2
+
+    @staticmethod
+    def _has_adjustments(db: sqlite3.Connection) -> bool:
+        # An unmigrated ledger has no manual deltas; reads keep working, writes never guess.
+        return db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                          "AND name = 'holiday_manual_adjustments'").fetchone() is not None
+
+    @classmethod
+    def _deltas(cls, db: sqlite3.Connection, userid: str, period: str) -> dict[str, int]:
+        if not cls._has_adjustments(db):
+            return {}
+        return dict(db.execute(
+            "SELECT holiday_id, sum(half_days) FROM holiday_manual_adjustments "
+            "WHERE userid = ? AND period = ? GROUP BY holiday_id", (userid, period),
+        ))
+
+    def _audit(self, db: sqlite3.Connection, action: str, target: str, payload: dict,
+               actor: str, auth_type: str, result: dict) -> None:
+        db.execute("INSERT INTO holiday_admin_audit VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (
+            uuid.uuid4().hex, action, target,
+            json.dumps(payload, sort_keys=True, ensure_ascii=False),
+            actor, auth_type,
+            json.dumps(result, sort_keys=True, ensure_ascii=False), self._now(),
+        ))
+
+    def month_view(self, period: str) -> dict:
+        """Read-only month evidence: rules, batch states, requests, deltas and balances."""
+        end = _period_end(period)
+        now = self._now()
+        with self._read_snapshot() as db:
+            rules = [dict(row) for row in db.execute(
+                "SELECT r.holiday_id, coalesce(c.name, r.holiday_id) AS name, c.date, c.advance_days, "
+                "r.period, r.quota_half_days, r.opens_at, r.cutoff_at, r.coverage_through, r.granted_at "
+                "FROM holiday_rules r LEFT JOIN holiday_catalog c USING (holiday_id) "
+                "WHERE r.period = ? ORDER BY r.cutoff_at, r.holiday_id", (period,))]
+            roster = dict(db.execute(
+                "SELECT holiday_id, count(*) FROM holiday_roster JOIN holiday_rules USING (holiday_id) "
+                "WHERE period = ? GROUP BY holiday_id", (period,)))
+            requests = {row[0]: row[1] for row in db.execute(
+                "SELECT state, count(*) FROM holiday_requests WHERE period = ? GROUP BY state", (period,))}
+            serialized = 0
+            if self._has_adjustments(db):
+                adjustments = [dict(row) for row in db.execute(
+                    "SELECT adjustment_id, operation_id, userid, holiday_id, half_days, reason, actor, "
+                    "created_at FROM holiday_manual_adjustments WHERE period = ? "
+                    "ORDER BY created_at, adjustment_id", (period,))]
+                serialized = sum(row["half_days"] for row in adjustments)
+            else:
+                adjustments = []
+            for rule in rules:
+                rule["roster_size"] = roster.get(rule["holiday_id"], 0)
+                rule["frozen"] = bool(rule["coverage_through"])
+                rule["granted"] = bool(rule["granted_at"])
+                if rule["granted_at"]:
+                    rule["state"] = "granted"
+                elif rule["coverage_through"]:
+                    rule["state"] = "granting"
+                elif now >= rule["cutoff_at"]:
+                    rule["state"] = "missed"
+                else:
+                    rule["state"] = "pending"
+            manual_ready = self._manual_ready(db)
+            employees = self._month_employees(db, period, rules)
+        return {
+            "period": period,
+            "now": now,
+            "writable": now < end,
+            "manual_ready": manual_ready,
+            "rules": rules,
+            "requests": {state: requests.get(state, 0)
+                         for state in ("reserved", "settled", "released", "refunded")},
+            "adjustments": adjustments,
+            "adjustment_total_half_days": serialized,
+            "employees": employees,
+        }
+
+    def _month_employees(self, db: sqlite3.Connection, period: str, rules: list[dict]) -> list[dict]:
+        quotas = {rule["holiday_id"]: rule["quota_half_days"] for rule in rules if rule["granted_at"]}
+        if not quotas:
+            return []
+        spent = {(row[0], row[1]): row[2] for row in db.execute(
+            "SELECT r.userid, a.holiday_id, sum(a.half_days) FROM holiday_allocations a "
+            "JOIN holiday_requests r USING (request_id) WHERE r.period = ? "
+            "AND r.state IN ('reserved', 'settled') GROUP BY r.userid, a.holiday_id", (period,))}
+        deltas: dict[tuple[str, str], int] = {}
+        if self._has_adjustments(db):
+            deltas = {(row[0], row[1]): row[2] for row in db.execute(
+                "SELECT userid, holiday_id, sum(half_days) FROM holiday_manual_adjustments "
+                "WHERE period = ? GROUP BY userid, holiday_id", (period,))}
+        members: dict[str, list[str]] = {}
+        for holiday_id in quotas:
+            for (userid,) in db.execute("SELECT userid FROM holiday_roster WHERE holiday_id = ?",
+                                        (holiday_id,)):
+                members.setdefault(userid, []).append(holiday_id)
+        result = []
+        for userid in sorted(members):
+            sources = []
+            for holiday_id in sorted(members[userid]):
+                available = (quotas[holiday_id] + deltas.get((userid, holiday_id), 0)
+                             - spent.get((userid, holiday_id), 0))
+                sources.append({"holiday_id": holiday_id, "available_half_days": max(available, 0)})
+            result.append({
+                "userid": userid,
+                "available_half_days": sum(item["available_half_days"] for item in sources),
+                "sources": sources,
+            })
+        return result
+
+    def retry_grant(self, holiday_id: str, reason: str, actor: str, auth_type: str) -> dict:
+        """Grant an already frozen batch from its original roster; never re-freezes."""
+        _id(holiday_id)
+        _id(actor)
+        if not isinstance(reason, str) or not reason.strip() or len(reason.strip()) > 500:
+            raise HolidayLedgerError("invalid_reason")
+        with self._write() as db:
+            if not self._manual_ready(db):
+                raise HolidayLedgerError('manual_schema_required')
+            rule = self._rule(db, holiday_id)
+            if self._now() >= _period_end(rule['period']):
+                raise HolidayLedgerError('window_closed')
+            if not rule["coverage_through"]:
+                raise HolidayLedgerError("trusted_coverage_missing")
+            already = bool(rule["granted_at"])
+            if not already:
+                db.execute("UPDATE holiday_rules SET granted_at = ? WHERE holiday_id = ?",
+                           (self._now(), holiday_id))
+            batch = self._batch(db, self._rule(db, holiday_id))
+            result = {
+                "holiday_id": holiday_id,
+                "state": batch.state,
+                "roster_size": batch.roster_size,
+                "already_granted": already,
+                "granted_at": self._rule(db, holiday_id)["granted_at"],
+            }
+            self._audit(db, "batch_retry", holiday_id,
+                        {"reason": reason.strip(), "already_granted": already}, actor, auth_type, result)
+            return result
+
+    def _plan_adjustment(self, db: sqlite3.Connection, userid: str, period: str,
+                         mode: str, half_days: int) -> dict:
+        if not self._manual_ready(db):
+            raise HolidayLedgerError('manual_schema_required')
+        end = _period_end(period)
+        if self._now() >= end:
+            raise HolidayLedgerError("window_closed")
+        if mode not in ("add", "subtract", "set"):
+            raise HolidayLedgerError("invalid_adjustment")
+        if type(half_days) is not int or half_days < 0 or half_days >= 2 ** 63:
+            raise HolidayLedgerError("invalid_half_days")
+        if mode in ("add", "subtract") and half_days == 0:
+            raise HolidayLedgerError("invalid_half_days")
+        sources = db.execute(
+            "SELECT h.holiday_id, h.quota_half_days FROM holiday_rules h "
+            "JOIN holiday_roster r USING (holiday_id) "
+            "WHERE r.userid = ? AND h.period = ? AND h.granted_at IS NOT NULL "
+            "ORDER BY h.cutoff_at, h.holiday_id", (userid, period)).fetchall()
+        if not sources:
+            raise HolidayLedgerError("not_granted")
+        spent = dict(db.execute(
+            "SELECT a.holiday_id, sum(a.half_days) FROM holiday_allocations a "
+            "JOIN holiday_requests r USING (request_id) "
+            "WHERE r.userid = ? AND r.period = ? AND r.state IN ('reserved', 'settled') "
+            "GROUP BY a.holiday_id", (userid, period)))
+        deltas = self._deltas(db, userid, period)
+        # Terminal requests remain in the ledger, so reserve-then-release
+        # changes this snapshot even if the available total returns to its old value.
+        requests = [tuple(row) for row in db.execute(
+            "SELECT request_id, state FROM holiday_requests WHERE userid = ? AND period = ? ORDER BY request_id",
+            (userid, period),
+        )]
+        revision = db.execute(
+            "SELECT count(*) FROM holiday_manual_adjustments WHERE userid = ? AND period = ?",
+            (userid, period),
+        ).fetchone()[0]
+        before = [(row["holiday_id"],
+                   row["quota_half_days"] + deltas.get(row["holiday_id"], 0)
+                   - spent.get(row["holiday_id"], 0)) for row in sources]
+        total = sum(amount for _, amount in before)
+        moves: list[tuple[str, int]] = []
+        if mode == "add":
+            delta = half_days
+            moves.append((before[0][0], delta))
+        elif mode == "set":
+            delta = half_days - total
+            if delta > 0:
+                moves.append((before[0][0], delta))
+            elif delta < 0:
+                left = -delta
+                for holiday_id, amount in before:
+                    take = min(left, max(amount, 0))
+                    if take:
+                        moves.append((holiday_id, -take))
+                        left -= take
+                    if not left:
+                        break
+                if left:
+                    raise HolidayLedgerError("insufficient_balance")
+        else:
+            delta = -half_days
+            left = half_days
+            for holiday_id, amount in before:
+                take = min(left, max(amount, 0))
+                if take:
+                    moves.append((holiday_id, -take))
+                    left -= take
+                if not left:
+                    break
+            if left:
+                raise HolidayLedgerError("insufficient_balance")
+        applied = dict(moves)
+        detail = [{"holiday_id": holiday_id, "before_half_days": amount,
+                   "delta_half_days": applied.get(holiday_id, 0),
+                   "after_half_days": amount + applied.get(holiday_id, 0)}
+                  for holiday_id, amount in before]
+        if any(item["after_half_days"] < 0 for item in detail):
+            raise HolidayLedgerError("insufficient_balance")
+        plan = {
+            "userid": userid,
+            "period": period,
+            "mode": mode,
+            "half_days": half_days,
+            "before_half_days": total,
+            "after_half_days": total + delta,
+            "delta_half_days": delta,
+            "sources": detail,
+            "changes": delta != 0,
+            "digest": _digest({"v": 1, "userid": userid, "period": period, "mode": mode,
+                               "half_days": half_days, "before": total, "after": total + delta,
+                               "sources": before, "moves": sorted(moves),
+                               "requests": requests, "revision": revision}),
+        }
+        return plan
+
+    def adjust_preview(self, userid: str, period: str, mode: str, half_days: int) -> dict:
+        _id(userid)
+        with self._read_snapshot() as db:
+            return self._plan_adjustment(db, userid, period, mode, half_days)
+
+    def adjust_confirm(self, operation_id: str, userid: str, period: str, mode: str,
+                       half_days: int, reason: str, digest: str, actor: str,
+                       auth_type: str) -> dict:
+        for value in (operation_id, userid, actor):
+            _id(value)
+        if not isinstance(reason, str) or not reason.strip() or len(reason.strip()) > 500:
+            raise HolidayLedgerError("invalid_reason")
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise HolidayLedgerError("preview_stale")
+        with self._write() as db:
+            if not self._manual_ready(db):
+                raise HolidayLedgerError('manual_schema_required')
+            payload = json.dumps(
+                {"mode": mode, "half_days": half_days, "reason": reason.strip(), "digest": digest},
+                sort_keys=True, ensure_ascii=False,
+            )
+            target = f"{userid}:{period}"
+            previous = db.execute(
+                "SELECT action, target, payload, actor, auth_type, result FROM holiday_admin_audit WHERE audit_id = ?",
+                (operation_id,),
+            ).fetchone()
+            if previous:
+                if tuple(previous)[:5] != ("adjustment", target, payload, actor, auth_type):
+                    raise HolidayLedgerError("idempotency_conflict")
+                return {**json.loads(previous["result"]), "already_applied": True}
+            plan = self._plan_adjustment(db, userid, period, mode, half_days)
+            if plan["digest"] != digest:
+                raise HolidayLedgerError("preview_stale")
+            now = self._now()
+            for item in plan["sources"]:
+                if not item["delta_half_days"]:
+                    continue
+                db.execute(
+                    "INSERT INTO holiday_manual_adjustments VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (uuid.uuid4().hex, operation_id, userid, period, item["holiday_id"],
+                     item["delta_half_days"], reason.strip(), actor, now))
+            result = {"userid": userid, "period": period, "already_applied": False,
+                      "mode": mode, "before_half_days": plan["before_half_days"],
+                      "after_half_days": plan["after_half_days"],
+                      "delta_half_days": plan["delta_half_days"],
+                      "sources": plan["sources"], "created_at": now}
+            db.execute("INSERT INTO holiday_admin_audit VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (
+                operation_id, "adjustment", target, payload, actor, auth_type,
+                json.dumps(result, sort_keys=True, ensure_ascii=False), now,
+            ))
+            return result
 
     def availability(self, userid: str, period: str) -> dict:
         _id(userid)
